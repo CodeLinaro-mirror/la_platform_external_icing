@@ -36,6 +36,7 @@
 #include "icing/file/posting_list/flash-index-storage.h"
 #include "icing/file/posting_list/posting-list-identifier.h"
 #include "icing/index/embed/embedding-hit.h"
+#include "icing/index/embed/embedding-reference.h"
 #include "icing/index/embed/embedding-scorer.h"
 #include "icing/index/embed/posting-list-embedding-hit-accessor.h"
 #include "icing/index/embed/quantizer.h"
@@ -48,6 +49,7 @@
 #include "icing/store/key-mapper.h"
 #include "icing/util/clock.h"
 #include "icing/util/crc32.h"
+#include "icing/util/embedding-util.h"
 #include "icing/util/encode-util.h"
 #include "icing/util/logging.h"
 #include "icing/util/status-macros.h"
@@ -64,10 +66,6 @@ constexpr uint32_t kEmbeddingHitListMapperMaxSize = 128 * 1024 * 1024;
 #else
 constexpr uint32_t kEmbeddingHitListMapperMaxSize = 64 * 1024 * 1024;
 #endif
-
-// The maximum length returned by encode_util::EncodeIntToCString is 5 for
-// uint32_t.
-constexpr uint32_t kEncodedDimensionLength = 5;
 
 constexpr uint32_t kInvalidShardId = std::numeric_limits<uint32_t>::max();
 
@@ -107,31 +105,6 @@ std::string GetQuantizedEmbeddingVectorsFilePath(std::string_view working_path,
       shard_id, num_shards);
 }
 
-// An injective function that maps the ordered pair (dimension, model_signature)
-// to a string, which is used to form a key for embedding_posting_list_mapper_.
-std::string GetPostingListKey(uint32_t dimension,
-                              std::string_view model_signature) {
-  std::string encoded_dimension_str =
-      encode_util::EncodeIntToCString(dimension);
-  // Make encoded_dimension_str to fixed kEncodedDimensionLength bytes.
-  while (encoded_dimension_str.size() < kEncodedDimensionLength) {
-    // C string cannot contain 0 bytes, so we append it using 1, just like what
-    // we do in encode_util::EncodeIntToCString.
-    //
-    // The reason that this works is because DecodeIntToString decodes a byte
-    // value of 0x01 as 0x00. When EncodeIntToCString returns an encoded
-    // dimension that is less than 5 bytes, it means that the dimension contains
-    // unencoded leading 0x00. So here we're explicitly encoding those bytes as
-    // 0x01.
-    encoded_dimension_str.push_back(1);
-  }
-  return absl_ports::StrCat(encoded_dimension_str, model_signature);
-}
-
-std::string GetPostingListKey(const PropertyProto::VectorProto& vector) {
-  return GetPostingListKey(vector.values().size(), vector.model_signature());
-}
-
 libtextclassifier3::StatusOr<Quantizer> CreateQuantizer(
     const PropertyProto::VectorProto& vector) {
   if (vector.values().empty()) {
@@ -143,14 +116,6 @@ libtextclassifier3::StatusOr<Quantizer> CreateQuantizer(
 }
 
 }  // namespace
-
-uint32_t EmbeddingIndex::GetShardId(uint32_t dimension,
-                                    std::string_view model_signature,
-                                    std::string_view schema_name) const {
-  return GetShardId(
-      GetPostingListKeyHash(GetPostingListKey(dimension, model_signature)),
-      SchemaStore::GetSchemaNameHash(schema_name));
-}
 
 libtextclassifier3::StatusOr<std::unique_ptr<EmbeddingIndex>>
 EmbeddingIndex::Create(const Filesystem* filesystem, std::string working_path,
@@ -346,7 +311,8 @@ EmbeddingIndex::GetAccessor(uint32_t dimension,
     return absl_ports::NotFoundError("EmbeddingIndex is empty");
   }
 
-  std::string key = GetPostingListKey(dimension, model_signature);
+  std::string key =
+      embedding_util::GetPostingListKey(dimension, model_signature);
   ICING_ASSIGN_OR_RETURN(PostingListIdentifier posting_list_id,
                          embedding_posting_list_mapper_->Get(key));
   ICING_ASSIGN_OR_RETURN(
@@ -359,42 +325,62 @@ EmbeddingIndex::GetAccessor(uint32_t dimension,
 }
 
 libtextclassifier3::StatusOr<uint32_t> EmbeddingIndex::AppendEmbeddingVector(
-    const PropertyProto::VectorProto& vector,
-    EmbeddingIndexingConfig::QuantizationType::Code quantization_type,
+    const EmbeddingReference& embedding, uint32_t dimension,
     uint32_t shard_id) {
-  uint32_t dimension = vector.values().size();
+  ICING_RETURN_IF_ERROR(embedding.Validate());
+  if (dimension == 0) {
+    return absl_ports::InvalidArgumentError("Dimension is 0");
+  }
+  if (dimension > std::numeric_limits<int32_t>::max() - sizeof(Quantizer)) {
+    return absl_ports::InvalidArgumentError(
+        "Dimension is too large and exceeds maximum supported size.");
+  }
+
   uint32_t location;
-  if (!feature_flags_->enable_embedding_quantization() ||
-      quantization_type == EmbeddingIndexingConfig::QuantizationType::NONE) {
+  if (embedding.float_vector != nullptr) {
     ICING_ASSIGN_OR_RETURN(FileBackedVector<float> * fbv_ptr,
                            GetOrCreateEmbeddingVector(shard_id));
     location = fbv_ptr->num_elements();
     ICING_ASSIGN_OR_RETURN(
         FileBackedVector<float>::MutableArrayView mutable_arr,
-        fbv_ptr->Allocate(dimension));
-    mutable_arr.SetArray(/*idx=*/0, vector.values().data(), dimension);
+        fbv_ptr->Allocate(static_cast<int32_t>(dimension)));
+    mutable_arr.SetArray(/*idx=*/0, embedding.float_vector,
+                         static_cast<int32_t>(dimension));
   } else {
     ICING_ASSIGN_OR_RETURN(FileBackedVector<char> * fbv_ptr,
                            GetOrCreateQuantizedEmbeddingVector(shard_id));
-    ICING_ASSIGN_OR_RETURN(Quantizer quantizer, CreateQuantizer(vector));
-    // Quantize the vector
-    std::vector<uint8_t> quantized_values;
-    quantized_values.reserve(vector.values().size());
-    for (float value : vector.values()) {
-      quantized_values.push_back(quantizer.Quantize(value));
-    }
-
-    // Store the quantizer and the quantized vector
     location = fbv_ptr->num_elements();
-    ICING_ASSIGN_OR_RETURN(FileBackedVector<char>::MutableArrayView mutable_arr,
-                           fbv_ptr->Allocate(sizeof(Quantizer) + dimension));
-    mutable_arr.SetArray(/*idx=*/0, reinterpret_cast<char*>(&quantizer),
-                         sizeof(Quantizer));
-    mutable_arr.SetArray(/*idx=*/sizeof(Quantizer),
-                         reinterpret_cast<char*>(quantized_values.data()),
-                         dimension);
+    ICING_ASSIGN_OR_RETURN(
+        FileBackedVector<char>::MutableArrayView mutable_arr,
+        fbv_ptr->Allocate(static_cast<int32_t>(sizeof(Quantizer) + dimension)));
+    mutable_arr.SetArray(/*idx=*/0, embedding.quantized_vector,
+                         static_cast<int32_t>(sizeof(Quantizer) + dimension));
   }
   return location;
+}
+
+libtextclassifier3::StatusOr<uint32_t> EmbeddingIndex::AppendEmbeddingVector(
+    const PropertyProto::VectorProto& vector,
+    EmbeddingIndexingConfig::QuantizationType::Code quantization_type,
+    uint32_t shard_id) {
+  uint32_t dimension = vector.values().size();
+  EmbeddingReference reference;
+  std::vector<char> quantized_data;
+  if (quantization_type == EmbeddingIndexingConfig::QuantizationType::NONE) {
+    reference.float_vector = vector.values().data();
+  } else {
+    ICING_ASSIGN_OR_RETURN(Quantizer quantizer, CreateQuantizer(vector));
+    quantized_data.resize(sizeof(Quantizer) + dimension);
+    memcpy(quantized_data.data(), &quantizer, sizeof(Quantizer));
+    // Quantize the vector
+    uint8_t* quantized_values =
+        reinterpret_cast<uint8_t*>(quantized_data.data() + sizeof(Quantizer));
+    for (int i = 0; i < dimension; ++i) {
+      quantized_values[i] = quantizer.Quantize(vector.values(i));
+    }
+    reference.quantized_vector = quantized_data.data();
+  }
+  return AppendEmbeddingVector(reference, dimension, shard_id);
 }
 
 libtextclassifier3::Status EmbeddingIndex::BufferEmbedding(
@@ -406,8 +392,8 @@ libtextclassifier3::Status EmbeddingIndex::BufferEmbedding(
   }
   ICING_RETURN_IF_ERROR(MarkIndexNonEmpty());
 
-  std::string key = GetPostingListKey(vector);
-  uint32_t shard_id = GetShardId(GetPostingListKeyHash(key),
+  std::string key = embedding_util::GetPostingListKey(vector);
+  uint32_t shard_id = GetShardId(embedding_util::GetPostingListKeyHash(key),
                                  SchemaStore::GetSchemaNameHash(schema_name));
   ICING_ASSIGN_OR_RETURN(
       uint32_t location,
@@ -485,35 +471,16 @@ libtextclassifier3::StatusOr<uint32_t> EmbeddingIndex::TransferEmbeddingVector(
     const EmbeddingHit& old_hit, uint32_t dimension,
     EmbeddingIndexingConfig::QuantizationType::Code quantization_type,
     uint32_t shard_id, EmbeddingIndex* new_index) const {
-  uint32_t new_location;
-  if (!feature_flags_->enable_embedding_quantization() ||
-      quantization_type == EmbeddingIndexingConfig::QuantizationType::NONE) {
-    ICING_ASSIGN_OR_RETURN(const float* old_vector,
+  EmbeddingReference embedding;
+  if (quantization_type == EmbeddingIndexingConfig::QuantizationType::NONE) {
+    ICING_ASSIGN_OR_RETURN(embedding.float_vector,
                            GetEmbeddingVector(old_hit, dimension, shard_id));
-
-    // Copy the embedding vector of the hit to the new index.
-    ICING_ASSIGN_OR_RETURN(FileBackedVector<float> * fbv_ptr,
-                           new_index->GetOrCreateEmbeddingVector(shard_id));
-    new_location = fbv_ptr->num_elements();
-    ICING_ASSIGN_OR_RETURN(
-        FileBackedVector<float>::MutableArrayView mutable_arr,
-        fbv_ptr->Allocate(dimension));
-    mutable_arr.SetArray(/*idx=*/0, old_vector, dimension);
   } else {
     ICING_ASSIGN_OR_RETURN(
-        const char* old_data,
+        embedding.quantized_vector,
         GetQuantizedEmbeddingVector(old_hit, dimension, shard_id));
-
-    // Copy the embedding vector of the hit to the new index.
-    ICING_ASSIGN_OR_RETURN(
-        FileBackedVector<char> * fbv_ptr,
-        new_index->GetOrCreateQuantizedEmbeddingVector(shard_id));
-    new_location = fbv_ptr->num_elements();
-    ICING_ASSIGN_OR_RETURN(FileBackedVector<char>::MutableArrayView mutable_arr,
-                           fbv_ptr->Allocate(sizeof(Quantizer) + dimension));
-    mutable_arr.SetArray(/*idx=*/0, old_data, sizeof(Quantizer) + dimension);
   }
-  return new_location;
+  return new_index->AppendEmbeddingVector(embedding, dimension, shard_id);
 }
 
 libtextclassifier3::Status EmbeddingIndex::TransferIndex(
@@ -531,12 +498,12 @@ libtextclassifier3::Status EmbeddingIndex::TransferIndex(
     std::string_view key = itr->GetKey();
     // This should never happen unless there is an inconsistency, or the index
     // is corrupted.
-    if (key.size() < kEncodedDimensionLength) {
+    if (key.size() < embedding_util::kEncodedDimensionLength) {
       return absl_ports::InternalError(
           "Got invalid key from embedding posting list mapper.");
     }
-    uint32_t dimension = encode_util::DecodeIntFromCString(
-        std::string_view(key.begin(), kEncodedDimensionLength));
+    ICING_ASSIGN_OR_RETURN(embedding_util::ParsedPostingListKey parsed_key,
+                           embedding_util::ParsePostingListKey(key));
 
     // Transfer hits
     std::vector<EmbeddingHit> new_hits;
@@ -583,7 +550,7 @@ libtextclassifier3::Status EmbeddingIndex::TransferIndex(
           // the shard id here for a new document, since it can have a
           // different schema type.
           if (schema_name_hash_or.ok()) {
-            shard_id = GetShardId(GetPostingListKeyHash(key),
+            shard_id = GetShardId(embedding_util::GetPostingListKeyHash(key),
                                   schema_name_hash_or.ValueOrDie());
           } else {
             shard_id = kInvalidShardId;
@@ -604,8 +571,8 @@ libtextclassifier3::Status EmbeddingIndex::TransferIndex(
 
         ICING_ASSIGN_OR_RETURN(
             uint32_t new_location,
-            TransferEmbeddingVector(old_hit, dimension, quantization_type,
-                                    shard_id, new_index));
+            TransferEmbeddingVector(old_hit, parsed_key.dimension,
+                                    quantization_type, shard_id, new_index));
         new_hits.push_back(EmbeddingHit(
             BasicHit(old_hit.basic_hit().section_id(), new_document_id),
             new_location));
@@ -708,20 +675,13 @@ EmbeddingIndex::EmbeddingHitAccessor::ScoreEmbeddingHit(
       embedding_index_.GetShardId(posting_list_key_hash_, schema_name_hash);
   int dimension = query.values().size();
   float semantic_score;
-  if (!embedding_index_.feature_flags_->enable_embedding_quantization() ||
-      quantization_type == EmbeddingIndexingConfig::QuantizationType::NONE) {
+  if (quantization_type == EmbeddingIndexingConfig::QuantizationType::NONE) {
     ICING_ASSIGN_OR_RETURN(
         const float* vector,
         embedding_index_.GetEmbeddingVector(hit, dimension, shard_id));
-    if (embedding_index_.feature_flags_->enable_eigen_embedding_scoring()) {
-      semantic_score = scorer.EigenScore(dimension,
-                                         /*v1=*/query.values().data(),
-                                         /*v2=*/vector);
-    } else {
-      semantic_score = scorer.Score(dimension,
-                                    /*v1=*/query.values().data(),
-                                    /*v2=*/vector);
-    }
+    semantic_score = scorer.EigenScore(dimension,
+                                       /*v1=*/query.values().data(),
+                                       /*v2=*/vector);
     ++embedding_stats_.num_unquantized_embeddings_scored;
     embedding_stats_.unquantized_shards_read.insert(shard_id);
     embedding_stats_.num_embedding_bytes_read +=
@@ -733,15 +693,9 @@ EmbeddingIndex::EmbeddingHitAccessor::ScoreEmbeddingHit(
     Quantizer quantizer(data);
     const uint8_t* quantized_vector =
         reinterpret_cast<const uint8_t*>(data + sizeof(Quantizer));
-    if (embedding_index_.feature_flags_->enable_eigen_embedding_scoring()) {
-      semantic_score = scorer.EigenScore(dimension,
-                                         /*v1=*/query.values().data(),
-                                         /*v2=*/quantized_vector, quantizer);
-    } else {
-      semantic_score = scorer.Score(dimension,
-                                    /*v1=*/query.values().data(),
-                                    /*v2=*/quantized_vector, quantizer);
-    }
+    semantic_score = scorer.EigenScore(dimension,
+                                       /*v1=*/query.values().data(),
+                                       /*v2=*/quantized_vector, quantizer);
     ++embedding_stats_.num_quantized_embeddings_scored;
     embedding_stats_.quantized_shards_read.insert(shard_id);
     embedding_stats_.num_embedding_bytes_read +=

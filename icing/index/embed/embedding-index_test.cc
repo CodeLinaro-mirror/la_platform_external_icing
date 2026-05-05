@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -35,6 +36,7 @@
 #include "icing/file/filesystem.h"
 #include "icing/file/portable-file-backed-proto-log.h"
 #include "icing/index/embed/embedding-hit.h"
+#include "icing/index/embed/embedding-reference.h"
 #include "icing/index/embed/quantizer.h"
 #include "icing/index/hit/hit.h"
 #include "icing/legacy/index/icing-filesystem.h"
@@ -73,6 +75,8 @@ static constexpr float kEpsQuantized = 0.01f;
 static constexpr uint32_t kDefaultDimension = 3;
 static const char kDefaultModelSignature[] = "model";
 static constexpr std::string_view kDefaultSchemaName = "type";
+
+}  // namespace
 
 class EmbeddingIndexTest : public Test {
  protected:
@@ -147,8 +151,8 @@ class EmbeddingIndexTest : public Test {
     ICING_ASSERT_OK(document_store_->Put(document_util::CreateDocumentWrapper(
         DocumentBuilder().SetKey("ns", "uri2").SetSchema("type").Build())));
 
-    default_shard_id_ = embedding_index_->GetShardId(
-        kDefaultDimension, kDefaultModelSignature, kDefaultSchemaName);
+    default_shard_id_ = GetShardId(embedding_index_.get(), kDefaultDimension,
+                                   kDefaultModelSignature, kDefaultSchemaName);
   }
 
   void TearDown() override {
@@ -165,6 +169,13 @@ class EmbeddingIndexTest : public Test {
       return absl_ports::InternalError("Failed to list directory");
     }
     return sub_dirs.size() == 1 && sub_dirs[0] == "metadata";
+  }
+
+  libtextclassifier3::StatusOr<uint32_t> AppendEmbeddingVector(
+      const EmbeddingReference& embedding, uint32_t dimension,
+      uint32_t shard_id) {
+    return embedding_index_->AppendEmbeddingVector(embedding, dimension,
+                                                   shard_id);
   }
 
   std::unique_ptr<FeatureFlags> feature_flags_;
@@ -189,22 +200,22 @@ class EmbeddingIndexTest : public Test {
 TEST_F(EmbeddingIndexTest, GetShardId) {
   // Hardcode some inputs to the GetShardId function, so that we can be aware of
   // any changes to the hashing function.
-  EXPECT_EQ(embedding_index_->GetShardId(768, "model1", "schema1"), 10);
-  EXPECT_EQ(embedding_index_->GetShardId(768, "model1", "schema2"), 4);
-  EXPECT_EQ(embedding_index_->GetShardId(768, "model2", "schema1"), 20);
-  EXPECT_EQ(embedding_index_->GetShardId(768, "model2", "schema2"), 14);
-  EXPECT_EQ(embedding_index_->GetShardId(1024, "model1", "schema1"), 27);
-  EXPECT_EQ(embedding_index_->GetShardId(1024, "model1", "schema2"), 21);
-  EXPECT_EQ(embedding_index_->GetShardId(1024, "model2", "schema1"), 1);
-  EXPECT_EQ(embedding_index_->GetShardId(1024, "model2", "schema2"), 27);
-  EXPECT_EQ(embedding_index_->GetShardId(100, "aa", "bb"), 4);
-  EXPECT_EQ(embedding_index_->GetShardId(100, "bb", "aa"), 20);
-  EXPECT_EQ(embedding_index_->GetShardId(100, "aa", "aa"), 27);
-  EXPECT_EQ(embedding_index_->GetShardId(100, "bb", "bb"), 29);
-  EXPECT_EQ(embedding_index_->GetShardId(100, "aa", "aaa"), 18);
-  EXPECT_EQ(embedding_index_->GetShardId(100, "bb", "bbb"), 11);
-  EXPECT_EQ(embedding_index_->GetShardId(100, "aaa", "aa"), 4);
-  EXPECT_EQ(embedding_index_->GetShardId(100, "bbb", "bb"), 13);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 768, "model1", "schema1"), 10);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 768, "model1", "schema2"), 4);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 768, "model2", "schema1"), 20);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 768, "model2", "schema2"), 14);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 1024, "model1", "schema1"), 27);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 1024, "model1", "schema2"), 21);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 1024, "model2", "schema1"), 1);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 1024, "model2", "schema2"), 27);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 100, "aa", "bb"), 4);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 100, "bb", "aa"), 20);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 100, "aa", "aa"), 27);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 100, "bb", "bb"), 29);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 100, "aa", "aaa"), 18);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 100, "bb", "bbb"), 11);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 100, "aaa", "aa"), 4);
+  EXPECT_EQ(GetShardId(embedding_index_.get(), 100, "bbb", "bb"), 13);
 }
 
 TEST_F(EmbeddingIndexTest, EmptyIndexContainsMetadataOnly) {
@@ -507,6 +518,58 @@ TEST_F(EmbeddingIndexTest, AddSingleEmbedding) {
   EXPECT_EQ(embedding_index_->last_added_document_id(), 0);
 }
 
+TEST_F(EmbeddingIndexTest, AppendEmbeddingReferenceDirectly) {
+  // Buffer some embedding first.
+  ICING_ASSERT_OK(embedding_index_->BufferEmbedding(
+      BasicHit(/*section_id=*/0, /*document_id=*/0), test_vector1_,
+      QUANTIZATION_TYPE_NONE, kDefaultSchemaName));
+  ICING_ASSERT_OK(embedding_index_->CommitBufferToIndex());
+
+  // Test Float Vector
+  std::vector<float> float_vector = {0.1f, 0.2f, 0.3f, 0.4f};
+  EmbeddingReference float_ref;
+  float_ref.float_vector = float_vector.data();
+  ICING_ASSERT_OK_AND_ASSIGN(
+      uint32_t float_location,
+      AppendEmbeddingVector(float_ref, /*dimension=*/3, default_shard_id_));
+  // Location should be after the first vector which had dimension=3
+  EXPECT_EQ(float_location, 3);
+  // Append it again with dimension=4
+  ICING_ASSERT_OK_AND_ASSIGN(
+      float_location,
+      AppendEmbeddingVector(float_ref, /*dimension=*/4, default_shard_id_));
+  EXPECT_EQ(float_location, 6);
+
+  EXPECT_THAT(
+      GetRawEmbeddingDataFromIndex(embedding_index_.get(), default_shard_id_),
+      ElementsAre(0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.4));
+
+  // Test Quantized Vector
+  ICING_ASSERT_OK_AND_ASSIGN(Quantizer quantizer,
+                             Quantizer::Create(0.1f, 0.3f));
+  std::vector<char> quantized_data(sizeof(Quantizer) + 4);
+  memcpy(quantized_data.data(), &quantizer, sizeof(Quantizer));
+  quantized_data[sizeof(Quantizer)] = quantizer.Quantize(0.1f);
+  quantized_data[sizeof(Quantizer) + 1] = quantizer.Quantize(0.2f);
+  quantized_data[sizeof(Quantizer) + 2] = quantizer.Quantize(0.3f);
+  quantized_data[sizeof(Quantizer) + 3] = quantizer.Quantize(0.4f);
+
+  EmbeddingReference quantized_ref;
+  quantized_ref.quantized_vector = quantized_data.data();
+  ICING_ASSERT_OK_AND_ASSIGN(
+      uint32_t quantized_location,
+      AppendEmbeddingVector(quantized_ref, /*dimension=*/3, default_shard_id_));
+  EXPECT_EQ(quantized_location, 0);
+  // Append it again with dimension=4
+  ICING_ASSERT_OK_AND_ASSIGN(
+      quantized_location,
+      AppendEmbeddingVector(quantized_ref, /*dimension=*/4, default_shard_id_));
+  EXPECT_EQ(quantized_location, 3 + sizeof(Quantizer));
+
+  EXPECT_THAT(embedding_index_->GetTotalQuantizedVectorSize(default_shard_id_),
+              Eq(3 + 4 + 2 * sizeof(Quantizer)));
+}
+
 TEST_F(EmbeddingIndexTest, AddSingleQuantizedEmbedding) {
   ICING_ASSERT_OK(embedding_index_->BufferEmbedding(
       BasicHit(kSectionIdQuantizedEmbedding, /*document_id=*/0), test_vector1_,
@@ -666,16 +729,14 @@ TEST_F(EmbeddingIndexTest, AddEmbeddingsFromDifferentModels) {
   // Check the shard for vector1.
   EXPECT_THAT(GetRawEmbeddingDataFromIndex(
                   embedding_index_.get(),
-                  embedding_index_->GetShardId(/*dimension=*/2,
-                                               /*model_signature=*/"model1",
-                                               kDefaultSchemaName)),
+                  GetShardId(embedding_index_.get(), /*dimension=*/2,
+                             /*model_signature=*/"model1", kDefaultSchemaName)),
               ElementsAre(0.1, 0.2));
   // Check the shard for vector2.
   EXPECT_THAT(GetRawEmbeddingDataFromIndex(
                   embedding_index_.get(),
-                  embedding_index_->GetShardId(/*dimension=*/3,
-                                               /*model_signature=*/"model2",
-                                               kDefaultSchemaName)),
+                  GetShardId(embedding_index_.get(), /*dimension=*/3,
+                             /*model_signature=*/"model2", kDefaultSchemaName)),
               ElementsAre(-0.1, -0.2, -0.3));
   EXPECT_EQ(embedding_index_->last_added_document_id(), 0);
 }
@@ -706,21 +767,21 @@ TEST_F(EmbeddingIndexTest,
                   EmbeddingHit(BasicHit(/*section_id=*/0, /*document_id=*/0),
                                /*location=*/0))));
   // Check the shard for vector1.
-  EXPECT_THAT(
-      GetRawEmbeddingDataFromIndex(
-          embedding_index_.get(),
-          embedding_index_->GetShardId(
-              /*dimension=*/2,
-              /*model_signature=*/kDefaultModelSignature, kDefaultSchemaName)),
-      ElementsAre(0.1, 0.2));
+  EXPECT_THAT(GetRawEmbeddingDataFromIndex(
+                  embedding_index_.get(),
+                  GetShardId(embedding_index_.get(),
+                             /*dimension=*/2,
+                             /*model_signature=*/kDefaultModelSignature,
+                             kDefaultSchemaName)),
+              ElementsAre(0.1, 0.2));
   // Check the shard for vector2.
-  EXPECT_THAT(
-      GetRawEmbeddingDataFromIndex(
-          embedding_index_.get(),
-          embedding_index_->GetShardId(
-              /*dimension=*/3,
-              /*model_signature=*/kDefaultModelSignature, kDefaultSchemaName)),
-      ElementsAre(-0.1, -0.2, -0.3));
+  EXPECT_THAT(GetRawEmbeddingDataFromIndex(
+                  embedding_index_.get(),
+                  GetShardId(embedding_index_.get(),
+                             /*dimension=*/3,
+                             /*model_signature=*/kDefaultModelSignature,
+                             kDefaultSchemaName)),
+              ElementsAre(-0.1, -0.2, -0.3));
   EXPECT_EQ(embedding_index_->last_added_document_id(), 0);
 }
 
@@ -1336,10 +1397,12 @@ TEST_F(EmbeddingIndexTest, OptimizeEmbeddingsFromDifferentModels) {
   PropertyProto::VectorProto vector2 = CreateVector("model1", {1, 2});
   PropertyProto::VectorProto vector3 =
       CreateVector("model2", {-0.1, -0.2, -0.3});
-  uint32_t vector1_and_vector2_shard_id = embedding_index_->GetShardId(
-      /*dimension=*/2, "model1", kDefaultSchemaName);
-  uint32_t vector3_shard_id = embedding_index_->GetShardId(
-      /*dimension=*/3, "model2", kDefaultSchemaName);
+  uint32_t vector1_and_vector2_shard_id =
+      GetShardId(embedding_index_.get(),
+                 /*dimension=*/2, "model1", kDefaultSchemaName);
+  uint32_t vector3_shard_id =
+      GetShardId(embedding_index_.get(),
+                 /*dimension=*/3, "model2", kDefaultSchemaName);
   ICING_ASSERT_OK(embedding_index_->BufferEmbedding(
       BasicHit(/*section_id=*/0, /*document_id=*/0), vector1,
       QUANTIZATION_TYPE_NONE, kDefaultSchemaName));
@@ -1431,10 +1494,12 @@ TEST_F(EmbeddingIndexTest,
   PropertyProto::VectorProto vector1 = CreateVector("model1", {0.1, 0.2});
   PropertyProto::VectorProto vector2 =
       CreateVector("model2", {-0.1, -0.2, -0.3});
-  uint32_t vector1_shard_id = embedding_index_->GetShardId(
-      /*dimension=*/2, "model1", kDefaultSchemaName);
-  uint32_t vector2_shard_id = embedding_index_->GetShardId(
-      /*dimension=*/3, "model2", kDefaultSchemaName);
+  uint32_t vector1_shard_id =
+      GetShardId(embedding_index_.get(),
+                 /*dimension=*/2, "model1", kDefaultSchemaName);
+  uint32_t vector2_shard_id =
+      GetShardId(embedding_index_.get(),
+                 /*dimension=*/3, "model2", kDefaultSchemaName);
   ICING_ASSERT_OK(embedding_index_->BufferEmbedding(
       BasicHit(/*section_id=*/0, /*document_id=*/0), vector1,
       QUANTIZATION_TYPE_NONE, kDefaultSchemaName));
@@ -1486,8 +1551,6 @@ TEST_F(EmbeddingIndexTest,
   EXPECT_EQ(embedding_index_->last_added_document_id(), 0);
 }
 
-}  // namespace
-
 TEST_F(EmbeddingIndexTest, ShardFileShouldBeLazilyCreated) {
   // Check no shard file exists after initialization.
   std::vector<std::string> files;
@@ -1503,8 +1566,8 @@ TEST_F(EmbeddingIndexTest, ShardFileShouldBeLazilyCreated) {
   std::unordered_set<uint32_t> shard_ids;
   for (int i = 0; i < 5; i++) {
     std::string schema_name = "schema" + std::to_string(i);
-    uint32_t shard_id = embedding_index_->GetShardId(
-        kDefaultDimension, kDefaultModelSignature, schema_name);
+    uint32_t shard_id = GetShardId(embedding_index_.get(), kDefaultDimension,
+                                   kDefaultModelSignature, schema_name);
     shard_ids.insert(shard_id);
 
     // Add a non-quantized embedding, and check if its corresponding shard
