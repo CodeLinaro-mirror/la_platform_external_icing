@@ -79,6 +79,9 @@ interface IIcingSearchEngine {
   /*HandleExpiredDocumentsResultProto*/ byte[] handleExpiredDocuments();
 
   @nullable
+  /*MaintainAnnIndexResultProto*/ byte[] maintainAnnIndex(in byte[] options);
+
+  @nullable
   /*BlobProto*/ byte[] openWriteBlob(in byte[] blobHandleProto);
 
   @nullable

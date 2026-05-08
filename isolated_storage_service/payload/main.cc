@@ -74,6 +74,8 @@ using ::icing::lib::HandleExpiredDocumentsResultProto;
 using ::icing::lib::IcingSearchEngine;
 using ::icing::lib::IcingSearchEngineOptions;
 using ::icing::lib::InitializeResultProto;
+using ::icing::lib::MaintainAnnIndexOptions;
+using ::icing::lib::MaintainAnnIndexResultProto;
 using ::icing::lib::OptimizeResultProto;
 using ::icing::lib::PersistToDiskResultProto;
 using ::icing::lib::PersistType;
@@ -573,6 +575,19 @@ class IcingConnectionImpl
 
     HandleExpiredDocumentsResultProto handle_result = icing_->HandleExpiredDocuments();
     SERIALIZE_AND_RETURN_ASTATUS(handle_result, handle_expired_documents_result_proto);
+  }
+
+  ScopedAStatus maintainAnnIndex(
+      const std::vector<uint8_t>& options_proto,
+      std::optional<std::vector<uint8_t>>* maintain_result_proto) {
+    CHECK_ICING_INIT(icing_);
+    CREATE_ACTIVE_REQUEST_AND_CHECK(conn_state_.CreateActiveRequest());
+
+    MaintainAnnIndexOptions options;
+    DESERIALIZE_OR_RETURN(options_proto, options);
+
+    MaintainAnnIndexResultProto maintain_result = icing_->MaintainAnnIndex(options);
+    SERIALIZE_AND_RETURN_ASTATUS(maintain_result, maintain_result_proto);
   }
 
   ScopedAStatus openWriteBlob(const std::vector<uint8_t>& blob_handle_proto,

@@ -86,9 +86,6 @@ class QualifiedIdJoinIndexingHandlerV3Test
         /*allow_circular_schema_definitions=*/true,
         /*enable_repeated_field_joins=*/true,
         /*enable_embedding_backup_generation=*/true,
-        /*enable_schema_database=*/true,
-        /*enable_smaller_decompression_buffer_size=*/true,
-        /*enable_passing_filter_to_children=*/true,
         /*enable_proto_log_new_header_format=*/true,
         /*enable_reusable_decompression_buffer=*/true,
         /*enable_schema_type_id_optimization=*/true,
@@ -96,8 +93,8 @@ class QualifiedIdJoinIndexingHandlerV3Test
         /*expired_document_purge_threshold_ms=*/0,
         /*enable_non_existent_qualified_id_join=*/GetParam(),
         /*enable_skip_set_schema_type_equality_check=*/true,
-        /*enable_embed_query_optimization=*/true,
-        /*enable_schema_definition_deduping=*/true);
+        /*enable_schema_definition_deduping=*/true,
+        /*enable_delete_propagation_from=*/true);
 
     if (!IsCfStringTokenization() && !IsReverseJniTokenization()) {
       ICING_ASSERT_OK(
