@@ -41,16 +41,17 @@ interface IIsolatedStorageService {
   /**
    * Inform the VM that a user has unlocked the device
    */
-  void onUserUnlocking();
+  void onUserUnlocking(int userId, boolean usePerUserStorage);
 
   /**
    * Returns an Icing connection for the given userId. Creates a new Icing connection if one does
    * not already exist for the given userId.
    *
    * @param userId The userId of the caller.
+   * @param usePerUserStorage Whether to use per-user encrypted storage.
    * @return An Icing connection for the given userId.
    */
-  IIcingSearchEngine getOrCreateIcingConnection(int userId);
+  IIcingSearchEngine getOrCreateIcingConnection(int userId, boolean usePerUserStorage);
 
   /**
    * Removes an Icing connection for the given userId.

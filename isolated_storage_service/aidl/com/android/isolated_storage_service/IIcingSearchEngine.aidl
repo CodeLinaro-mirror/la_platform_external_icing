@@ -76,6 +76,12 @@ interface IIcingSearchEngine {
   void invalidateNextPageToken(long nextPageToken);
 
   @nullable
+  /*HandleExpiredDocumentsResultProto*/ byte[] handleExpiredDocuments();
+
+  @nullable
+  /*MaintainAnnIndexResultProto*/ byte[] maintainAnnIndex(in byte[] options);
+
+  @nullable
   /*BlobProto*/ byte[] openWriteBlob(in byte[] blobHandleProto);
 
   @nullable
@@ -86,6 +92,12 @@ interface IIcingSearchEngine {
 
   @nullable
   /*BlobProto*/ byte[] commitBlob(in byte[] blobHandleProto);
+
+  @nullable
+  /*BlobProto*/ byte[] getAllBlobInfos();
+
+  @nullable
+  /*BlobProto*/ byte[] putBlobInfos(in byte[] blobProto);
 
   @nullable
   /*DeleteResultProto*/ byte[] deleteDoc(String name_space, String uri);

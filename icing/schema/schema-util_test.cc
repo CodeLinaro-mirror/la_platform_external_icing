@@ -2438,6 +2438,55 @@ TEST_P(SchemaUtilTest, NewSchemaMissingPropertyIsIncompatible) {
               Eq(schema_delta));
 }
 
+TEST_P(SchemaUtilTest, PropertyConfigReorderingIsCompatible) {
+  // Configure old schema
+  SchemaProto old_schema =
+      SchemaBuilder()
+          .AddType(SchemaTypeConfigBuilder()
+                       .SetType(kEmailType)
+                       .AddProperty(PropertyConfigBuilder()
+                                        .SetName("prop1")
+                                        .SetDataType(TYPE_STRING)
+                                        .SetCardinality(CARDINALITY_REQUIRED))
+                       .AddProperty(PropertyConfigBuilder()
+                                        .SetName("prop2")
+                                        .SetDataType(TYPE_INT64)
+                                        .SetCardinality(CARDINALITY_OPTIONAL))
+                       .AddProperty(PropertyConfigBuilder()
+                                        .SetName("prop3")
+                                        .SetDataType(TYPE_STRING)
+                                        .SetCardinality(CARDINALITY_OPTIONAL)))
+          .Build();
+
+  // Configure new schema with the properties in a different order
+  SchemaProto new_schema =
+      SchemaBuilder()
+          .AddType(SchemaTypeConfigBuilder()
+                       .SetType(kEmailType)
+                       .AddProperty(PropertyConfigBuilder()
+                                        .SetName("prop2")
+                                        .SetDataType(TYPE_INT64)
+                                        .SetCardinality(CARDINALITY_OPTIONAL))
+                       .AddProperty(PropertyConfigBuilder()
+                                        .SetName("prop1")
+                                        .SetDataType(TYPE_STRING)
+                                        .SetCardinality(CARDINALITY_REQUIRED))
+                       .AddProperty(PropertyConfigBuilder()
+                                        .SetName("prop3")
+                                        .SetDataType(TYPE_STRING)
+                                        .SetCardinality(CARDINALITY_OPTIONAL)))
+          .Build();
+
+  SchemaUtil::SchemaDelta schema_delta;
+  if (feature_flags_->enable_schema_definition_deduping()) {
+    schema_delta.schema_types_changed_fully_compatible.insert(kEmailType);
+  }
+  SchemaUtil::DependentMap no_dependents_map;
+  EXPECT_THAT(SchemaUtil::ComputeCompatibilityDelta(
+                  old_schema, new_schema, no_dependents_map, *feature_flags_),
+              Eq(schema_delta));
+}
+
 TEST_P(SchemaUtilTest, CompatibilityOfDifferentCardinalityOk) {
   // Configure less restrictive schema based on cardinality
   SchemaProto less_restrictive_schema =
@@ -2936,6 +2985,19 @@ TEST_P(SchemaUtilTest, ChangingIndexedVectorPropertiesMakesIndexIncompatible) {
                                .SetCardinality(CARDINALITY_OPTIONAL)))
           .Build();
 
+  SchemaProto schema_with_ann_property =
+      SchemaBuilder()
+          .AddType(
+              SchemaTypeConfigBuilder()
+                  .SetType(kPersonType)
+                  .AddProperty(
+                      PropertyConfigBuilder()
+                          .SetName("Property")
+                          .SetDataTypeVector(
+                              EMBEDDING_INDEXING_APPROXIMATE_NEAREST_NEIGHBOR)
+                          .SetCardinality(CARDINALITY_OPTIONAL)))
+          .Build();
+
   SchemaUtil::SchemaDelta schema_delta;
   schema_delta.schema_types_index_incompatible.insert(kPersonType);
 
@@ -2949,6 +3011,18 @@ TEST_P(SchemaUtilTest, ChangingIndexedVectorPropertiesMakesIndexIncompatible) {
   // New schema lost an indexed vector property.
   EXPECT_THAT(SchemaUtil::ComputeCompatibilityDelta(
                   schema_with_indexed_property, schema_with_unindexed_property,
+                  no_dependents_map, *feature_flags_),
+              Eq(schema_delta));
+
+  // New schema gained a new ANN vector property.
+  EXPECT_THAT(SchemaUtil::ComputeCompatibilityDelta(
+                  schema_with_unindexed_property, schema_with_ann_property,
+                  no_dependents_map, *feature_flags_),
+              Eq(schema_delta));
+
+  // Switch from linear search to ANN.
+  EXPECT_THAT(SchemaUtil::ComputeCompatibilityDelta(
+                  schema_with_indexed_property, schema_with_ann_property,
                   no_dependents_map, *feature_flags_),
               Eq(schema_delta));
 }
@@ -3617,9 +3691,10 @@ TEST_P(SchemaUtilTest, AddingNewNonJoinablePropertyShouldRemainJoinCompatible) {
               IsEmpty());
 }
 
-TEST_P(SchemaUtilTest, ChangingJoinablePropertiesPropagateDeleteIsCompatible) {
+TEST_P(SchemaUtilTest,
+       ChangingJoinablePropertiesPropagateDeleteIsJoinIncompatible) {
   // Configure old schema
-  SchemaProto old_schema =
+  SchemaProto old_schema_without_delete_propagation =
       SchemaBuilder()
           .AddType(SchemaTypeConfigBuilder().SetType("MyType").AddProperty(
               PropertyConfigBuilder()
@@ -3631,7 +3706,7 @@ TEST_P(SchemaUtilTest, ChangingJoinablePropertiesPropagateDeleteIsCompatible) {
           .Build();
 
   // Configure new schema with delete propagation type PROPAGATE_FROM
-  SchemaProto new_schema_with_optional =
+  SchemaProto new_schema_with_delete_propagation =
       SchemaBuilder()
           .AddType(SchemaTypeConfigBuilder().SetType("MyType").AddProperty(
               PropertyConfigBuilder()
@@ -3642,13 +3717,23 @@ TEST_P(SchemaUtilTest, ChangingJoinablePropertiesPropagateDeleteIsCompatible) {
                   .SetCardinality(CARDINALITY_REQUIRED)))
           .Build();
 
-  SchemaUtil::SchemaDelta schema_delta;
-  schema_delta.schema_types_changed_fully_compatible.insert("MyType");
+  SchemaUtil::SchemaDelta expected_schema_delta;
+  expected_schema_delta.schema_types_join_incompatible.insert("MyType");
+
+  // New schema enabled delete propagation.
   SchemaUtil::DependentMap no_dependents_map;
   EXPECT_THAT(SchemaUtil::ComputeCompatibilityDelta(
-                  old_schema, new_schema_with_optional, no_dependents_map,
+                  old_schema_without_delete_propagation,
+                  new_schema_with_delete_propagation, no_dependents_map,
                   *feature_flags_),
-              Eq(schema_delta));
+              Eq(expected_schema_delta));
+
+  // New schema disabled a joinable property.
+  EXPECT_THAT(SchemaUtil::ComputeCompatibilityDelta(
+                  old_schema_without_delete_propagation,
+                  new_schema_with_delete_propagation, no_dependents_map,
+                  *feature_flags_),
+              Eq(expected_schema_delta));
 }
 
 TEST_P(SchemaUtilTest, AddingTypeIsCompatible) {
@@ -4431,17 +4516,14 @@ TEST_P(SchemaUtilTest,
   // We need to explicitly override enable_repeated_field_joins to false.
   feature_flags_ = std::make_unique<FeatureFlags>(
       GetParam().allow_circular_schema_definitions(),
-      /*enable_scorable_properties=*/true,
-      /*enable_embedding_quantization=*/true,
       /*enable_repeated_field_joins=*/false,
       /*enable_embedding_backup_generation=*/true,
-      /*enable_schema_database=*/true,
-      /*release_backup_schema_file_if_overlay_present=*/true,
-      /*enable_strict_page_byte_size_limit=*/true,
-      /*enable_smaller_decompression_buffer_size=*/true,
-      /*enable_eigen_embedding_scoring=*/true,
-      /*enable_passing_filter_to_children=*/true,
-      /*enable_proto_log_new_header_format=*/true);
+      /*enable_optimize_improvements=*/true,
+      /*expired_document_purge_threshold_ms=*/0,
+      /*enable_non_existent_qualified_id_join=*/true,
+      /*enable_skip_set_schema_type_equality_check=*/true,
+      /*enable_schema_definition_deduping=*/true,
+      /*enable_delete_propagation_from=*/true);
   SchemaProto schema =
       SchemaBuilder()
           .AddType(SchemaTypeConfigBuilder().SetType("MyType").AddProperty(
@@ -4498,17 +4580,14 @@ TEST_P(SchemaUtilTest, ValidateJoinablePropertyCanHaveRepeatedCardinality) {
   // We need to explicitly override enable_repeated_field_joins to true.
   feature_flags_ = std::make_unique<FeatureFlags>(
       GetParam().allow_circular_schema_definitions(),
-      /*enable_scorable_properties=*/true,
-      /*enable_embedding_quantization=*/true,
       /*enable_repeated_field_joins=*/true,
       /*enable_embedding_backup_generation=*/true,
-      /*enable_schema_database=*/true,
-      /*release_backup_schema_file_if_overlay_present=*/true,
-      /*enable_strict_page_byte_size_limit=*/true,
-      /*enable_smaller_decompression_buffer_size=*/true,
-      /*enable_eigen_embedding_scoring=*/true,
-      /*enable_passing_filter_to_children=*/true,
-      /*enable_proto_log_new_header_format=*/true);
+      /*enable_optimize_improvements=*/true,
+      /*expired_document_purge_threshold_ms=*/0,
+      /*enable_non_existent_qualified_id_join=*/true,
+      /*enable_skip_set_schema_type_equality_check=*/true,
+      /*enable_schema_definition_deduping=*/true,
+      /*enable_delete_propagation_from=*/true);
 
   SchemaProto schema =
       SchemaBuilder()
@@ -5829,31 +5908,25 @@ TEST_P(SchemaUtilTest, ValidateScorableType_DisabledForUnsupportedDataTypes) {
 INSTANTIATE_TEST_SUITE_P(
     SchemaUtilTest, SchemaUtilTest,
     testing::Values(FeatureFlags(
-                        /*enable_circular_schema_definitions=*/false,
-                        /*enable_scorable_properties=*/true,
-                        /*enable_embedding_quantization=*/true,
+                        /*allow_circular_schema_definitions=*/false,
                         /*enable_repeated_field_joins=*/true,
                         /*enable_embedding_backup_generation=*/true,
-                        /*enable_schema_database=*/true,
-                        /*release_backup_schema_file_if_overlay_present=*/true,
-                        /*enable_strict_page_byte_size_limit=*/true,
-                        /*enable_smaller_decompression_buffer_size=*/true,
-                        /*enable_eigen_embedding_scoring=*/true,
-                        /*enable_passing_filter_to_children=*/true,
-                        /*enable_proto_log_new_header_format=*/true),
+                        /*enable_optimize_improvements=*/true,
+                        /*expired_document_purge_threshold_ms=*/0,
+                        /*enable_non_existent_qualified_id_join=*/true,
+                        /*enable_skip_set_schema_type_equality_check=*/true,
+                        /*enable_schema_definition_deduping=*/false,
+                        /*enable_delete_propagation_from=*/true),
                     FeatureFlags(
-                        /*enable_circular_schema_definitions=*/true,
-                        /*enable_scorable_properties=*/true,
-                        /*enable_embedding_quantization=*/true,
+                        /*allow_circular_schema_definitions=*/true,
                         /*enable_repeated_field_joins=*/true,
                         /*enable_embedding_backup_generation=*/true,
-                        /*enable_schema_database=*/true,
-                        /*release_backup_schema_file_if_overlay_present=*/true,
-                        /*enable_strict_page_byte_size_limit=*/true,
-                        /*enable_smaller_decompression_buffer_size=*/true,
-                        /*enable_eigen_embedding_scoring=*/true,
-                        /*enable_passing_filter_to_children=*/true,
-                        /*enable_proto_log_new_header_format=*/true)));
+                        /*enable_optimize_improvements=*/true,
+                        /*expired_document_purge_threshold_ms=*/0,
+                        /*enable_non_existent_qualified_id_join=*/true,
+                        /*enable_skip_set_schema_type_equality_check=*/true,
+                        /*enable_schema_definition_deduping=*/true,
+                        /*enable_delete_propagation_from=*/true)));
 
 struct IsIndexedPropertyTestParam {
   PropertyConfigProto property_config;
