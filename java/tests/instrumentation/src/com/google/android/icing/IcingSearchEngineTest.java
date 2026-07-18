@@ -478,6 +478,8 @@ public final class IcingSearchEngineTest {
     BatchPutResultProto expected =
         BatchPutResultProto.newBuilder()
             .setStatus(StatusProto.newBuilder().setCode(StatusProto.Code.OK))
+            .setRequestBytes(0)
+            .setResponseBytes(11)
             .build();
     assertThat(actualProto).isEqualTo(expected);
 

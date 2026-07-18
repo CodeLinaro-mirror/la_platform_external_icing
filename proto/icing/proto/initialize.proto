@@ -149,7 +149,7 @@ message IcingSearchEngineMarkerProto {
   optional OperationType.Code operation_type = 1;
 }
 
-// Next tag: 56
+// Next tag: 58
 message IcingSearchEngineOptions {
   // Directory to persist files for Icing. Required.
   // If Icing was previously initialized with this directory, it will reload
@@ -537,11 +537,31 @@ message IcingSearchEngineOptions {
   // Note: This flag should ONLY be enabled in tests.
   optional bool enable_manual_persist_to_disk = 55;
 
+  // Whether to enable the account property incompatibility check.
+  //
+  // If set to true, Icing will check for the following incompatibility when
+  // updating the schema:
+  // - Changing an existing property from an account property to a regular
+  //   property is COMPATIBLE.
+  // - Changing an existing regular property into an account property is
+  //   INCOMPATIBLE.
+  // - Introducing a completely new property and defining it as an account
+  //   property is COMPATIBLE.
+  optional bool enable_account_property_incompatibility_check = 56;
+
+  // Whether to release schema-store's cached proto instances after use.
+  //
+  // Once enabled, the schema-store will release its cached proto instances
+  // after Initialize() or SetSchema(). This saves memory, at the cost of
+  // slower subsequent calls to GetSchema() (which will need to reload from
+  // disk).
+  optional bool schema_store_release_cached_proto_after_use = 57;
+
   reserved 2, 20, 25;
 }
 
 // Result of a call to IcingSearchEngine.Initialize
-// Next tag: 6
+// Next tag: 7
 message InitializeResultProto {
   // Status code can be one of:
   //   OK
@@ -575,4 +595,9 @@ message InitializeResultProto {
 
   // TODO(b/147699081): Add a field to indicate lost_schema and lost_documents.
   // go/icing-library-apis.
+
+  // Size of the InitializeResultProto response in bytes.
+  // This field is not populated by libicing and is populated by the
+  // IcingSearchEngine java class.
+  optional int32 response_bytes = 6;
 }

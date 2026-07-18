@@ -22,7 +22,6 @@
 #include "icing/monkey_test/monkey-test-util.h"
 #include "icing/portable/platform.h"
 #include "icing/proto/debug.pb.h"
-#include "icing/schema/section.h"
 
 namespace icing {
 namespace lib {
@@ -35,16 +34,6 @@ void TestGeneralApis(uint32_t seed) {
       /*num_uris=*/1000,
       /*index_merge_size=*/1024 * 512,
       /*initialize_by_existing_data=*/false);
-  config.possible_num_properties = {0,
-                                    1,
-                                    2,
-                                    4,
-                                    8,
-                                    16,
-                                    kTotalNumSections / 2,
-                                    kTotalNumSections,
-                                    kTotalNumSections + 1,
-                                    kTotalNumSections * 2};
   config.possible_num_tokens = {0, 1, 4, 16, 64, 256};
   config.possible_num_vectors = {0, 1, 4, 8};
   config.possible_vector_dimensions = {8, 16, 128, 512, 768};
@@ -55,8 +44,9 @@ void TestGeneralApis(uint32_t seed) {
       {&IcingMonkeyTestRunner::DoGetAllNamespaces, 50},
       {&IcingMonkeyTestRunner::DoDelete, 50},
       {&IcingMonkeyTestRunner::DoDeleteByNamespace, 50},
-      {&IcingMonkeyTestRunner::DoDeleteBySchemaType, 45},
+      {&IcingMonkeyTestRunner::DoDeleteBySchemaType, 40},
       {&IcingMonkeyTestRunner::DoDeleteByQuery, 20},
+      {&IcingMonkeyTestRunner::DoMaintainAnnIndex, 5},
       {&IcingMonkeyTestRunner::DoOptimize, 4},
       {&IcingMonkeyTestRunner::DoUpdateSchema, 4},
       {&IcingMonkeyTestRunner::DoPersistToDisk, 4},
