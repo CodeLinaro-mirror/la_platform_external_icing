@@ -272,13 +272,16 @@ class IcingConnectionImpl
     ICING_LOG(INFO) << "Icing PersistToDisk: safe termination for user "
                     << user_id_;
     PersistToDiskResultProto persist_to_disk_result =
-        icing_->PersistToDisk(icing::lib::PersistType::RECOVERY_PROOF);
+        icing_->PersistToDisk(icing::lib::PersistType::SHUTDOWN);
     if (persist_to_disk_result.status().code() != StatusProto::OK) {
       ICING_LOG(WARNING) << "Failed to handle Icing PersistToDisk for user "
                          << user_id_ << ". Code: "
                          << static_cast<int>(persist_to_disk_result.status().code())
                          << ", message: "
                          << persist_to_disk_result.status().message();
+    } else {
+      ICING_LOG(INFO) << "Successfully handle Icing PersistToDisk for user "
+                      << user_id_ << " at termination.";
     }
   }
 
