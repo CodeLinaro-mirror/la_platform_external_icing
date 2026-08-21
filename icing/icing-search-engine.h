@@ -818,6 +818,18 @@ class IcingSearchEngine {
       PersistType::Code persist_type, PersistToDiskStatsProto* persist_stats)
       ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
+  // Helper method to persist all data, compile the latency, and transform the
+  // status into the result proto.
+  //
+  // @param persist_type: The type of persistence guarantee that PersistToDisk
+  //                      should provide.
+  // @param persist_to_disk_result: The NON-null object to populate status and
+  //                                stats.
+  void PersistToDiskAndTransformStatusLocked(
+      PersistType::Code persist_type,
+      PersistToDiskResultProto* persist_to_disk_result)
+      ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   // Helper method to persist derived data (excluding document store) with
   // RECOVERY_PROOF mode.
   //
@@ -1172,7 +1184,7 @@ class IcingSearchEngine {
   IndexRestorationResult RestoreIndexIfNeeded()
       ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
-  // Helper method to discard search (term, integer) indices.
+  // Helper method to discard all search indices (term, integer, embedding).
   //
   // Returns:
   //   OK on success
@@ -1205,6 +1217,12 @@ class IcingSearchEngine {
   // This is used to schedule the task with the task scheduler.
   std::function<void()> CreateMaintainAnnIndexTask(int retry_count = 0)
       ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Helper method to run MaintainAnnIndex with shared lock.
+  void MaintainAnnIndexLocked(const MaintainAnnIndexOptions& options,
+                              Timer* maintain_timer, StatusProto* result_status,
+                              MaintainAnnIndexResultProto& result_proto)
+      ICING_SHARED_LOCKS_REQUIRED(mutex_);
 };
 
 }  // namespace lib
