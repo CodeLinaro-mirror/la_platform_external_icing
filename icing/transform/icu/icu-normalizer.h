@@ -103,6 +103,13 @@ class IcuNormalizer : public Normalizer {
         std::string_view term, CharacterIterator char_itr,
         std::string_view normalized_term) const;
 
+    // Returns a CharacterIterator pointing to one past the end of the segment
+    // of a Hanzi term that (once transliterated to Pinyin) matches with
+    // pinyin_query.
+    CharacterIterator FindPinyinMatchEndPosition(
+        std::string_view term, CharacterIterator char_itr,
+        std::string_view pinyin_query) const;
+
    private:
     explicit TermTransformer(UTransliterator* u_transliterator);
 
