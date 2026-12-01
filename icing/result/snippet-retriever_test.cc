@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "icing/text_classifier/lib3/utils/base/status.h"
+#include "icing/text_classifier/lib3/utils/base/statusor.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "icing/document-builder.h"
@@ -55,6 +56,7 @@
 #include "icing/transform/normalizer.h"
 #include "icing/util/icu-data-file-helper.h"
 #include "icing/util/snippet-helpers.h"
+#include "icing/util/status-macros.h"
 #include "unicode/uloc.h"
 
 namespace icing {
@@ -170,6 +172,20 @@ class SnippetRetrieverTest : public testing::Test {
     filesystem_.DeleteDirectoryRecursively(test_dir_.c_str());
   }
 
+  libtextclassifier3::StatusOr<std::unique_ptr<SnippetRetriever>>
+  CreatePinyinSnippetRetriever() {
+    NormalizerRulesConfig pinyin_rules_config;
+    pinyin_rules_config.enable_pinyin_normalization = true;
+    NormalizerOptions pinyin_options(
+        /*max_term_byte_size=*/std::numeric_limits<int32_t>::max(),
+        /*enable_icu_normalizer=*/true, pinyin_rules_config);
+    ICING_ASSIGN_OR_RETURN(pinyin_normalizer_,
+                           normalizer_factory::Create(pinyin_options));
+    return SnippetRetriever::Create(schema_store_.get(),
+                                    language_segmenter_.get(),
+                                    pinyin_normalizer_.get());
+  }
+
   std::unique_ptr<FeatureFlags> feature_flags_;
   Filesystem filesystem_;
   FakeClock fake_clock_;
@@ -177,6 +193,7 @@ class SnippetRetrieverTest : public testing::Test {
   std::unique_ptr<LanguageSegmenter> language_segmenter_;
   std::unique_ptr<SnippetRetriever> snippet_retriever_;
   std::unique_ptr<Normalizer> normalizer_;
+  std::unique_ptr<Normalizer> pinyin_normalizer_;
   std::unique_ptr<const JniCache> jni_cache_;
   ResultSpecProto::SnippetSpecProto snippet_spec_;
   std::string test_dir_;
@@ -2602,6 +2619,495 @@ TEST_F(SnippetRetrieverTest, HybridSearchSnippet) {
   EXPECT_THAT(GetMatches(content, snippet.entries(7)), ElementsAre("subject"));
   EXPECT_THAT(GetSubMatches(content, snippet.entries(7)),
               ElementsAre("subject"));
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingExactMatch) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SnippetRetriever> pinyin_snippet_retriever,
+      CreatePinyinSnippetRetriever());
+  if (!pinyin_normalizer_->NormalizeTerm("每天", /*is_query_term=*/false)
+           .pinyin_term.has_value()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU normalizer.";
+  }
+
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("icing", "email/1")
+                               .SetSchema("email")
+                               .AddStringProperty("subject", "Hello 每天 World")
+                               .AddStringProperty("body", "北京")
+                               .Build();
+
+  SectionIdMask section_mask = 0b00000011;
+
+  // 1. Exact match with continuous Pinyin "meitian" on subject
+  {
+    SectionRestrictQueryTermsMap query_terms{{"", {"meitian"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_EXACT);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, document, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    EXPECT_THAT(snippet.entries(0).property_name(), Eq("subject"));
+    std::string_view content =
+        GetString(&document, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("每天"));
+  }
+
+  // 2. Exact match with space-separated Pinyin "mei tian" on subject
+  {
+    SectionRestrictQueryTermsMap query_terms{{"", {"mei tian"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_EXACT);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, document, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    EXPECT_THAT(snippet.entries(0).property_name(), Eq("subject"));
+    std::string_view content =
+        GetString(&document, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("每天"));
+  }
+
+  // 3. Exact match on body property "北京" (configured as TERM_MATCH_EXACT)
+  // with "beijing"
+  {
+    SectionRestrictQueryTermsMap query_terms{{"", {"beijing"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_EXACT);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, document, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    EXPECT_THAT(snippet.entries(0).property_name(), Eq("body"));
+    std::string_view content =
+        GetString(&document, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("北京"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("北京"));
+  }
+
+  // 4. Exact match with four-character Chinese idiom ("一心一意")
+  {
+    DocumentProto doc_idiom =
+        DocumentBuilder()
+            .SetKey("icing", "email/3")
+            .SetSchema("email")
+            .AddStringProperty("subject", "做事要一心一意")
+            .Build();
+    SectionRestrictQueryTermsMap query_terms{{"", {"yixinyiyi"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_EXACT);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, doc_idiom, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc_idiom, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)),
+                ElementsAre("一心一意"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("一心一意"));
+  }
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingPrefixMatch) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SnippetRetriever> pinyin_snippet_retriever,
+      CreatePinyinSnippetRetriever());
+  if (!pinyin_normalizer_->NormalizeTerm("每天", /*is_query_term=*/false)
+           .pinyin_term.has_value()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU normalizer.";
+  }
+
+  SectionIdMask section_mask = 0b00000011;
+
+  // 1. Prefix match with single syllable "mei" on "每天" in a TERM_MATCH_PREFIX
+  // property ("subject") matches under both TERM_MATCH_PREFIX and
+  // TERM_MATCH_EXACT query match types.
+  for (TermMatchType::Code query_match_type :
+       {TERM_MATCH_PREFIX, TERM_MATCH_EXACT}) {
+    DocumentProto document =
+        DocumentBuilder()
+            .SetKey("icing", "email/1")
+            .SetSchema("email")
+            .AddStringProperty("subject", "Hello 每天 World")
+            .AddStringProperty("body", "每天")
+            .Build();
+    SectionRestrictQueryTermsMap query_terms{{"", {"mei"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, query_match_type);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, document, kDocumentId0, section_mask);
+    // Only "subject" (TERM_MATCH_PREFIX) is snippeted; "body"
+    // (TERM_MATCH_EXACT) is not snippeted by a syllable prefix.
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    EXPECT_THAT(snippet.entries(0).property_name(), Eq("subject"));
+    std::string_view content =
+        GetString(&document, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)), ElementsAre("每"));
+  }
+
+  // 2. Multi-syllable prefix matches (both continuous and space-separated) on
+  // four-character Chinese idiom "一心一意" ("yi xin yi yi")
+  DocumentProto doc_idiom = DocumentBuilder()
+                                .SetKey("icing", "email/3")
+                                .SetSchema("email")
+                                .AddStringProperty("subject", "做事要一心一意")
+                                .Build();
+  for (const std::string& two_syllable_prefix : {"yixin", "yi xin"}) {
+    SectionRestrictQueryTermsMap query_terms{{"", {two_syllable_prefix}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, doc_idiom, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc_idiom, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)),
+                ElementsAre("一心一意"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("一心"));
+  }
+
+  for (const std::string& three_syllable_prefix : {"yixinyi", "yi xin yi"}) {
+    SectionRestrictQueryTermsMap query_terms{{"", {three_syllable_prefix}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, doc_idiom, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc_idiom, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)),
+                ElementsAre("一心一意"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("一心一"));
+  }
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingIncompleteSyllableDoesNotMatch) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SnippetRetriever> pinyin_snippet_retriever,
+      CreatePinyinSnippetRetriever());
+  if (!pinyin_normalizer_->NormalizeTerm("每天", /*is_query_term=*/false)
+           .pinyin_term.has_value()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU normalizer.";
+  }
+
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("icing", "email/1")
+                               .SetSchema("email")
+                               .AddStringProperty("subject", "Hello 每天 World")
+                               .Build();
+  SectionIdMask section_mask = 0b00000011;
+
+  // Incomplete syllable prefixes ("m", "me", "meit") do not match "每天".
+  for (const std::string& incomplete_query : {"m", "me", "meit"}) {
+    SectionRestrictQueryTermsMap query_terms{{"", {incomplete_query}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, document, kDocumentId0, section_mask);
+    EXPECT_THAT(snippet.entries(), IsEmpty())
+        << "Unexpected match for query: " << incomplete_query;
+  }
+
+  // When a document contains both an English word "me" and Hanzi "每天"
+  // ("mei tian"), query "me" snippets ONLY the English word "me" and does not
+  // falsely snippet "每".
+  DocumentProto mixed_doc = DocumentBuilder()
+                                .SetKey("icing", "email/2")
+                                .SetSchema("email")
+                                .AddStringProperty("subject", "Call me 每天")
+                                .Build();
+  SectionRestrictQueryTermsMap query_terms{{"", {"me"}}};
+  SnippetContext snippet_context(
+      query_terms, /*embedding_query_vector_metadata=*/{},
+      /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+  SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+      snippet_context, mixed_doc, kDocumentId0, section_mask);
+  ASSERT_THAT(snippet.entries(), SizeIs(1));
+  std::string_view content =
+      GetString(&mixed_doc, snippet.entries(0).property_name());
+  EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("me"));
+  EXPECT_THAT(GetSubMatches(content, snippet.entries(0)), ElementsAre("me"));
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingStandardRetrieverDoesNotMatch) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("icing", "email/1")
+                               .SetSchema("email")
+                               .AddStringProperty("subject", "Hello 每天 World")
+                               .Build();
+  SectionIdMask section_mask = 0b00000011;
+
+  // Standard snippet_retriever_ (without Pinyin normalizer) does NOT match.
+  SectionRestrictQueryTermsMap query_terms{{"", {"meitian"}}};
+  SnippetContext snippet_context(
+      query_terms, /*embedding_query_vector_metadata=*/{},
+      /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_EXACT);
+  SnippetProto snippet = snippet_retriever_->RetrieveSnippet(
+      snippet_context, document, kDocumentId0, section_mask);
+  EXPECT_THAT(snippet.entries(), IsEmpty());
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingNonMatchingAndEmptyContent) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SnippetRetriever> pinyin_snippet_retriever,
+      CreatePinyinSnippetRetriever());
+  if (!pinyin_normalizer_->NormalizeTerm("每天", /*is_query_term=*/false)
+           .pinyin_term.has_value()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU normalizer.";
+  }
+
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("icing", "email/1")
+                               .SetSchema("email")
+                               .AddStringProperty("subject", "Hello 每天 World")
+                               .Build();
+  SectionIdMask section_mask = 0b00000011;
+
+  // 1. Non-matching Pinyin query ("shanghai") and query longer than Hanzi token
+  // ("meitianduo") produce empty snippets.
+  for (const std::string& query : {"shanghai", "meitianduo"}) {
+    SectionRestrictQueryTermsMap query_terms{{"", {query}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, document, kDocumentId0, section_mask);
+    EXPECT_THAT(snippet.entries(), IsEmpty())
+        << "Unexpected match for query: " << query;
+  }
+
+  // 2. Empty property string produces empty snippet.
+  DocumentProto doc_empty = DocumentBuilder()
+                                .SetKey("icing", "email/2")
+                                .SetSchema("email")
+                                .AddStringProperty("subject", "")
+                                .Build();
+  SectionRestrictQueryTermsMap query_terms{{"", {"meitian"}}};
+  SnippetContext snippet_context(
+      query_terms, /*embedding_query_vector_metadata=*/{},
+      /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_EXACT);
+  SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+      snippet_context, doc_empty, kDocumentId0, section_mask);
+  EXPECT_THAT(snippet.entries(), IsEmpty());
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingMultipleOccurrences) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SnippetRetriever> pinyin_snippet_retriever,
+      CreatePinyinSnippetRetriever());
+  if (!pinyin_normalizer_->NormalizeTerm("每天", /*is_query_term=*/false)
+           .pinyin_term.has_value()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU normalizer.";
+  }
+
+  DocumentProto doc_repeated =
+      DocumentBuilder()
+          .SetKey("icing", "email/1")
+          .SetSchema("email")
+          .AddStringProperty("subject", "每天学习，每天进步")
+          .Build();
+  SectionIdMask section_mask = 0b00000011;
+
+  // 1. Exact query "meitian" matches both occurrences of "每天".
+  {
+    SectionRestrictQueryTermsMap query_terms{{"", {"meitian"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_EXACT);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, doc_repeated, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    EXPECT_THAT(snippet.entries(0).property_name(), Eq("subject"));
+    std::string_view content =
+        GetString(&doc_repeated, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)),
+                ElementsAre("每天", "每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("每天", "每天"));
+  }
+
+  // 2. Prefix query "mei" matches both occurrences with submatch "每".
+  {
+    SectionRestrictQueryTermsMap query_terms{{"", {"mei"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, doc_repeated, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    EXPECT_THAT(snippet.entries(0).property_name(), Eq("subject"));
+    std::string_view content =
+        GetString(&doc_repeated, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)),
+                ElementsAre("每天", "每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("每", "每"));
+  }
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingHomophonesAndSharedPrefix) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SnippetRetriever> pinyin_snippet_retriever,
+      CreatePinyinSnippetRetriever());
+  if (!pinyin_normalizer_->NormalizeTerm("每天", /*is_query_term=*/false)
+           .pinyin_term.has_value()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU normalizer.";
+  }
+
+  // Document contains two words sharing the first Pinyin syllable "shang":
+  // "上海" ("shang hai") and "商务" ("shang wu").
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("icing", "email/1")
+                               .SetSchema("email")
+                               .AddStringProperty("subject", "上海 商务")
+                               .Build();
+  SectionIdMask section_mask = 0b00000011;
+
+  // 1. Shared prefix "shang" snippets both tokens with submatches "上" and
+  // "商".
+  {
+    SectionRestrictQueryTermsMap query_terms{{"", {"shang"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, document, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&document, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)),
+                ElementsAre("上海", "商务"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("上", "商"));
+  }
+
+  // 2. Full Pinyin "shanghai" snippets only "上海".
+  {
+    SectionRestrictQueryTermsMap query_terms{{"", {"shanghai"}}};
+    SnippetContext snippet_context(
+        query_terms, /*embedding_query_vector_metadata=*/{},
+        /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+    SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+        snippet_context, document, kDocumentId0, section_mask);
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&document, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("上海"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("上海"));
+  }
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingPropertyRestriction) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SnippetRetriever> pinyin_snippet_retriever,
+      CreatePinyinSnippetRetriever());
+  if (!pinyin_normalizer_->NormalizeTerm("每天", /*is_query_term=*/false)
+           .pinyin_term.has_value()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU normalizer.";
+  }
+
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("icing", "email/1")
+                               .SetSchema("email")
+                               .AddStringProperty("subject", "Hello 每天 World")
+                               .AddStringProperty("body", "每天")
+                               .Build();
+  SectionIdMask section_mask = 0b00000011;
+
+  // Property-restricted Pinyin query for "subject" matches only "subject".
+  SectionRestrictQueryTermsMap query_terms{{"subject", {"mei"}}};
+  SnippetContext snippet_context(
+      query_terms, /*embedding_query_vector_metadata=*/{},
+      /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+  SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+      snippet_context, document, kDocumentId0, section_mask);
+  ASSERT_THAT(snippet.entries(), SizeIs(1));
+  EXPECT_THAT(snippet.entries(0).property_name(), Eq("subject"));
+  std::string_view content =
+      GetString(&document, snippet.entries(0).property_name());
+  EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+  EXPECT_THAT(GetSubMatches(content, snippet.entries(0)), ElementsAre("每"));
+}
+
+TEST_F(SnippetRetrieverTest, PinyinSnippetingCanonicalHanziQuery) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SnippetRetriever> pinyin_snippet_retriever,
+      CreatePinyinSnippetRetriever());
+  if (!pinyin_normalizer_->NormalizeTerm("每天", /*is_query_term=*/false)
+           .pinyin_term.has_value()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU normalizer.";
+  }
+
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("icing", "email/1")
+                               .SetSchema("email")
+                               .AddStringProperty("subject", "Hello 每天 World")
+                               .Build();
+  SectionIdMask section_mask = 0b00000011;
+
+  SectionRestrictQueryTermsMap query_terms{{"", {"每"}}};
+  SnippetContext snippet_context(
+      query_terms, /*embedding_query_vector_metadata=*/{},
+      /*embedding_match_info_map=*/{}, snippet_spec_, TERM_MATCH_PREFIX);
+  SnippetProto snippet = pinyin_snippet_retriever->RetrieveSnippet(
+      snippet_context, document, kDocumentId0, section_mask);
+  ASSERT_THAT(snippet.entries(), SizeIs(1));
+  EXPECT_THAT(snippet.entries(0).property_name(), Eq("subject"));
+  std::string_view content =
+      GetString(&document, snippet.entries(0).property_name());
+  EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+  EXPECT_THAT(GetSubMatches(content, snippet.entries(0)), ElementsAre("每"));
 }
 
 }  // namespace
