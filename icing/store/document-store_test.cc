@@ -14,6 +14,7 @@
 
 #include "icing/store/document-store.h"
 
+#include <cctype>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -38,6 +39,7 @@
 #include "icing/portable/gzip_stream.h"
 #include "icing/portable/platform.h"
 #include "icing/proto/debug.pb.h"
+#include "icing/proto/deletion.pb.h"
 #include "icing/proto/document.pb.h"
 #include "icing/proto/document_wrapper.pb.h"
 #include "icing/proto/internal/scorable_property_set.pb.h"
@@ -50,7 +52,9 @@
 #include "icing/schema/schema-store.h"
 #include "icing/store/corpus-associated-scoring-data.h"
 #include "icing/store/corpus-id.h"
+#include "icing/store/deletion-store.h"
 #include "icing/store/document-associated-score-data.h"
+#include "icing/store/document-change.h"
 #include "icing/store/document-filter-data.h"
 #include "icing/store/document-group-info.h"
 #include "icing/store/document-id.h"
@@ -95,6 +99,7 @@ using ::testing::Not;
 using ::testing::Optional;
 using ::testing::Pair;
 using ::testing::Pointee;
+using ::testing::Property;
 using ::testing::Return;
 using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
@@ -324,6 +329,45 @@ class DocumentStoreTest
             DocumentWrapper>::kDefaultCompressionThresholdBytes,
         protobuf_ports::kDefaultMemLevel,
         /*initialize_stats=*/nullptr);
+  }
+
+  libtextclassifier3::StatusOr<std::unique_ptr<DeletionStore>>
+  CreateDeletionStore() {
+    std::string deletion_store_dir = test_dir_ + "/deletion_store";
+    if (!filesystem_.CreateDirectoryRecursively(deletion_store_dir.c_str())) {
+      return absl_ports::InternalError("Failed to create deletion store dir.");
+    }
+    ICING_ASSIGN_OR_RETURN(
+        DeletionStore::CreateResult create_result,
+        DeletionStore::Create(
+            &filesystem_, deletion_store_dir,
+            PortableFileBackedProtoLog<DeletionEvent>::kDefaultCompressionLevel,
+            PortableFileBackedProtoLog<
+                DeletionEvent>::kDefaultCompressionThresholdBytes,
+            protobuf_ports::kDefaultMemLevel));
+    return std::move(create_result.deletion_store);
+  }
+
+  libtextclassifier3::StatusOr<DocumentStore::CreateResult>
+  CreateDocumentStoreWithDeletionStore(const std::string& base_dir,
+                                       DeletionStore* deletion_store,
+                                       const FeatureFlags* feature_flags) {
+    return DocumentStore::Create(
+        &filesystem_, base_dir, &fake_clock_, schema_store_.get(),
+        feature_flags,
+        /*force_recovery_and_revalidate_documents=*/false,
+        GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+        PortableFileBackedProtoLog<DocumentWrapper>::kDefaultCompressionLevel,
+        PortableFileBackedProtoLog<
+            DocumentWrapper>::kDefaultCompressionThresholdBytes,
+        protobuf_ports::kDefaultMemLevel,
+        /*initialize_stats=*/nullptr, deletion_store);
+  }
+
+  libtextclassifier3::StatusOr<DocumentStore::CreateResult>
+  CreateDocumentStoreWithDeletionStore(DeletionStore* deletion_store) {
+    return CreateDocumentStoreWithDeletionStore(
+        document_store_dir_, deletion_store, feature_flags_.get());
   }
 
   std::unique_ptr<FeatureFlags> feature_flags_;
@@ -3190,21 +3234,24 @@ TEST_P(DocumentStoreTest,
             /*length_in_tokens=*/5,
             /*has_valid_scorable_property_cache_index=*/true,
             /*effective_last_update_timestamp_ms=*/kLastUpdateTimestampMs1)));
-    // The deleted document's proto was erased from the log, so its timestamp
-    // can't be recovered and its entry gets 0.
+    // The deleted document's proto was erased from the log, and document3 has
+    // no timestamp. Both are trailing entries, so they are filled with one
+    // more than the largest timestamp.
     EXPECT_THAT(doc_store->GetDocumentAssociatedScoreData(document_id2),
                 IsOkAndHolds(EqualsDocumentAssociatedScoreData(
                     kInvalidCorpusId, /*document_score=*/-1,
                     /*creation_timestamp_ms=*/-1, /*length_in_tokens=*/0,
                     /*has_valid_scorable_property_cache_index=*/false,
-                    /*effective_last_update_timestamp_ms=*/0)));
+                    /*effective_last_update_timestamp_ms=*/
+                    kLastUpdateTimestampMs1 + 1)));
     EXPECT_THAT(
         doc_store->GetDocumentAssociatedScoreData(document_id3),
         IsOkAndHolds(EqualsDocumentAssociatedScoreData(
             /*corpus_id=*/0, document1_score_, document1_creation_timestamp_,
             /*length_in_tokens=*/3,
             /*has_valid_scorable_property_cache_index=*/true,
-            /*effective_last_update_timestamp_ms=*/0)));
+            /*effective_last_update_timestamp_ms=*/kLastUpdateTimestampMs1 +
+                1)));
   }
 }
 
@@ -3849,6 +3896,941 @@ TEST_P(DocumentStoreTest, OptimizeIntoKeepsDocumentTimestamps) {
       create_result.document_store->Get("namespace", "1"));
   EXPECT_THAT(optimized_document.last_update_timestamp_ms(), Eq(1000));
   EXPECT_THAT(optimized_document.original_creation_timestamp_ms(), Eq(1000));
+}
+
+TEST_P(DocumentStoreTest, BackfillFillsZerosWithTheNextTimestamp) {
+  std::vector<DocumentId> document_ids;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    for (int64_t last_update_timestamp_ms : {1000, 0, 0, 1010}) {
+      DocumentBuilder builder;
+      builder.SetKey("namespace", std::to_string(document_ids.size()))
+          .SetSchema("email");
+      if (last_update_timestamp_ms != 0) {
+        builder.SetLastUpdateTimestampMs(last_update_timestamp_ms);
+      }
+      ICING_ASSERT_OK_AND_ASSIGN(
+          DocumentStore::PutResult put_result,
+          create_result.document_store->Put(
+              CreateDocumentWrapper(builder.Build(), /*num_string_tokens=*/1)));
+      document_ids.push_back(put_result.new_document_id);
+    }
+  }
+
+  // Force the derived files to be regenerated from the document log.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      DocumentStore::Create(
+          &filesystem_, document_store_dir_, &fake_clock_, schema_store_.get(),
+          feature_flags_.get(),
+          /*force_recovery_and_revalidate_documents=*/true,
+          GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+          PortableFileBackedProtoLog<DocumentWrapper>::kDefaultCompressionLevel,
+          PortableFileBackedProtoLog<
+              DocumentWrapper>::kDefaultCompressionThresholdBytes,
+          protobuf_ports::kDefaultMemLevel,
+          /*initialize_stats=*/nullptr));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[0]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1000))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[1]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1010))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[2]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1010))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[3]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1010))));
+}
+
+TEST_P(DocumentStoreTest, BackfillKeepsZerosWhenNoTimestampHasBeenIssued) {
+  // E.g. offline observers are enabled for the first time: the document log
+  // header value is 0 and no document has a timestamp.
+  std::vector<DocumentId> document_ids;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    for (int i = 0; i < 2; ++i) {
+      ICING_ASSERT_OK_AND_ASSIGN(
+          DocumentStore::PutResult put_result,
+          create_result.document_store->Put(
+              CreateDocumentWrapper(DocumentBuilder()
+                                        .SetKey("namespace", std::to_string(i))
+                                        .SetSchema("email")
+                                        .Build(),
+                                    /*num_string_tokens=*/1)));
+      document_ids.push_back(put_result.new_document_id);
+    }
+  }
+  fake_clock_.SetSystemTimeMilliseconds(3000);
+
+  // Force the derived files to be regenerated from the document log.
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        DocumentStore::Create(
+            &filesystem_, document_store_dir_, &fake_clock_,
+            schema_store_.get(), feature_flags_.get(),
+            /*force_recovery_and_revalidate_documents=*/true,
+            GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionLevel,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionThresholdBytes,
+            protobuf_ports::kDefaultMemLevel,
+            /*initialize_stats=*/nullptr));
+    std::unique_ptr<DocumentStore> doc_store =
+        std::move(create_result.document_store);
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(document_ids[0]),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(0))));
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(document_ids[1]),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(0))));
+    EXPECT_THAT(doc_store->last_issued_timestamp_ms(), Eq(0));
+  }
+  EXPECT_THAT(GetDocumentLogLastIssuedTimestamp(document_store_dir_),
+              IsOkAndHolds(0));
+}
+
+TEST_P(DocumentStoreTest, BackfillFillsLeadingZerosWhenTimestampHasBeenIssued) {
+  // Once a timestamp has been issued, entries before the first non-zero entry
+  // are filled too, since they can be documents put while offline observers
+  // were disabled.
+  std::vector<DocumentId> document_ids;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    for (int64_t last_update_timestamp_ms : {0, 0, 1000}) {
+      DocumentBuilder builder;
+      builder.SetKey("namespace", std::to_string(document_ids.size()))
+          .SetSchema("email");
+      if (last_update_timestamp_ms != 0) {
+        builder.SetLastUpdateTimestampMs(last_update_timestamp_ms);
+      }
+      ICING_ASSERT_OK_AND_ASSIGN(
+          DocumentStore::PutResult put_result,
+          create_result.document_store->Put(
+              CreateDocumentWrapper(builder.Build(), /*num_string_tokens=*/1)));
+      document_ids.push_back(put_result.new_document_id);
+    }
+  }
+
+  // Force the derived files to be regenerated from the document log.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      DocumentStore::Create(
+          &filesystem_, document_store_dir_, &fake_clock_, schema_store_.get(),
+          feature_flags_.get(),
+          /*force_recovery_and_revalidate_documents=*/true,
+          GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+          PortableFileBackedProtoLog<DocumentWrapper>::kDefaultCompressionLevel,
+          PortableFileBackedProtoLog<
+              DocumentWrapper>::kDefaultCompressionThresholdBytes,
+          protobuf_ports::kDefaultMemLevel,
+          /*initialize_stats=*/nullptr));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[0]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1000))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[1]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1000))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[2]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1000))));
+}
+
+TEST_P(DocumentStoreTest, BackfillFillsAllZerosAboveDocumentLogHeaderValue) {
+  // A document is put with a timestamp, and then replaced without one, e.g.
+  // while offline observers were disabled. The replaced document is erased
+  // from the log, so no entry has a timestamp, but the document log header
+  // still has the issued one.
+  DocumentProto document_with_timestamp = DocumentBuilder()
+                                              .SetKey("namespace", "1")
+                                              .SetSchema("email")
+                                              .SetLastUpdateTimestampMs(1000)
+                                              .Build();
+  DocumentProto document_without_timestamp =
+      DocumentBuilder().SetKey("namespace", "1").SetSchema("email").Build();
+  DocumentId old_document_id;
+  DocumentId new_document_id;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::PutResult put_result1,
+        create_result.document_store->Put(CreateDocumentWrapper(
+            document_with_timestamp, /*num_string_tokens=*/1)));
+    old_document_id = put_result1.new_document_id;
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::PutResult put_result2,
+        create_result.document_store->Put(CreateDocumentWrapper(
+            document_without_timestamp, /*num_string_tokens=*/1)));
+    new_document_id = put_result2.new_document_id;
+  }
+  ICING_ASSERT_OK(SetDocumentLogLastIssuedTimestamp(
+      document_store_dir_, /*last_issued_timestamp_ms=*/1000));
+
+  // Force the derived files to be regenerated from the document log.
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        DocumentStore::Create(
+            &filesystem_, document_store_dir_, &fake_clock_,
+            schema_store_.get(), feature_flags_.get(),
+            /*force_recovery_and_revalidate_documents=*/true,
+            GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionLevel,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionThresholdBytes,
+            protobuf_ports::kDefaultMemLevel,
+            /*initialize_stats=*/nullptr));
+    std::unique_ptr<DocumentStore> doc_store =
+        std::move(create_result.document_store);
+    // Both entries are filled with a value above the header value, so the
+    // replacement is reported to a client that synced at 1000.
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(old_document_id),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(1001))));
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(new_document_id),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(1001))));
+    EXPECT_THAT(doc_store->last_issued_timestamp_ms(), Eq(1001));
+  }
+  EXPECT_THAT(GetDocumentLogLastIssuedTimestamp(document_store_dir_),
+              IsOkAndHolds(1001));
+}
+
+TEST_P(DocumentStoreTest, BackfillFillsTrailingZerosAboveLargestTimestamp) {
+  std::vector<DocumentId> document_ids;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    for (int64_t last_update_timestamp_ms : {1000, 0, 0}) {
+      DocumentBuilder builder;
+      builder.SetKey("namespace", std::to_string(document_ids.size()))
+          .SetSchema("email");
+      if (last_update_timestamp_ms != 0) {
+        builder.SetLastUpdateTimestampMs(last_update_timestamp_ms);
+      }
+      ICING_ASSERT_OK_AND_ASSIGN(
+          DocumentStore::PutResult put_result,
+          create_result.document_store->Put(
+              CreateDocumentWrapper(builder.Build(), /*num_string_tokens=*/1)));
+      document_ids.push_back(put_result.new_document_id);
+    }
+  }
+  ICING_ASSERT_OK(SetDocumentLogLastIssuedTimestamp(
+      document_store_dir_, /*last_issued_timestamp_ms=*/1500));
+
+  // Force the derived files to be regenerated from the document log.
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        DocumentStore::Create(
+            &filesystem_, document_store_dir_, &fake_clock_,
+            schema_store_.get(), feature_flags_.get(),
+            /*force_recovery_and_revalidate_documents=*/true,
+            GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionLevel,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionThresholdBytes,
+            protobuf_ports::kDefaultMemLevel,
+            /*initialize_stats=*/nullptr));
+    std::unique_ptr<DocumentStore> doc_store =
+        std::move(create_result.document_store);
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(document_ids[0]),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(1000))));
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(document_ids[1]),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(1501))));
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(document_ids[2]),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(1501))));
+    // The restored last issued timestamp covers the filled values, and the
+    // value is persisted in the document log header.
+    EXPECT_THAT(doc_store->last_issued_timestamp_ms(), Eq(1501));
+  }
+  EXPECT_THAT(GetDocumentLogLastIssuedTimestamp(document_store_dir_),
+              IsOkAndHolds(1501));
+}
+
+TEST_P(DocumentStoreTest,
+       BackfillFillsTrailingZerosWithClockWhenAheadOfLargestTimestamp) {
+  std::vector<DocumentId> document_ids;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    for (int64_t last_update_timestamp_ms : {1000, 0, 0}) {
+      DocumentBuilder builder;
+      builder.SetKey("namespace", std::to_string(document_ids.size()))
+          .SetSchema("email");
+      if (last_update_timestamp_ms != 0) {
+        builder.SetLastUpdateTimestampMs(last_update_timestamp_ms);
+      }
+      ICING_ASSERT_OK_AND_ASSIGN(
+          DocumentStore::PutResult put_result,
+          create_result.document_store->Put(
+              CreateDocumentWrapper(builder.Build(), /*num_string_tokens=*/1)));
+      document_ids.push_back(put_result.new_document_id);
+    }
+  }
+  fake_clock_.SetSystemTimeMilliseconds(3000);
+
+  // Force the derived files to be regenerated from the document log.
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        DocumentStore::Create(
+            &filesystem_, document_store_dir_, &fake_clock_,
+            schema_store_.get(), feature_flags_.get(),
+            /*force_recovery_and_revalidate_documents=*/true,
+            GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionLevel,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionThresholdBytes,
+            protobuf_ports::kDefaultMemLevel,
+            /*initialize_stats=*/nullptr));
+    std::unique_ptr<DocumentStore> doc_store =
+        std::move(create_result.document_store);
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(document_ids[0]),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(1000))));
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(document_ids[1]),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(3000))));
+    EXPECT_THAT(
+        doc_store->GetDocumentAssociatedScoreData(document_ids[2]),
+        IsOkAndHolds(Property(
+            &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+            Eq(3000))));
+    EXPECT_THAT(doc_store->last_issued_timestamp_ms(), Eq(3000));
+  }
+  EXPECT_THAT(GetDocumentLogLastIssuedTimestamp(document_store_dir_),
+              IsOkAndHolds(3000));
+}
+
+TEST_P(DocumentStoreTest, BackfillFillsErasedDocuments) {
+  std::vector<DocumentId> document_ids;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    for (int64_t last_update_timestamp_ms : {1000, 1005, 1010}) {
+      DocumentBuilder builder;
+      builder.SetKey("namespace", std::to_string(document_ids.size()))
+          .SetSchema("email");
+      if (last_update_timestamp_ms != 0) {
+        builder.SetLastUpdateTimestampMs(last_update_timestamp_ms);
+      }
+      ICING_ASSERT_OK_AND_ASSIGN(
+          DocumentStore::PutResult put_result,
+          create_result.document_store->Put(
+              CreateDocumentWrapper(builder.Build(), /*num_string_tokens=*/1)));
+      document_ids.push_back(put_result.new_document_id);
+    }
+    // The deleted document's proto is erased from the log, so its timestamp
+    // is not available when the derived files are regenerated.
+    ICING_ASSERT_OK(create_result.document_store->Delete(
+        "namespace", "1", fake_clock_.GetSystemTimeMilliseconds()));
+  }
+
+  // Force the derived files to be regenerated from the document log.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      DocumentStore::Create(
+          &filesystem_, document_store_dir_, &fake_clock_, schema_store_.get(),
+          feature_flags_.get(),
+          /*force_recovery_and_revalidate_documents=*/true,
+          GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+          PortableFileBackedProtoLog<DocumentWrapper>::kDefaultCompressionLevel,
+          PortableFileBackedProtoLog<
+              DocumentWrapper>::kDefaultCompressionThresholdBytes,
+          protobuf_ports::kDefaultMemLevel,
+          /*initialize_stats=*/nullptr));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[0]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1000))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[1]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1010))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[2]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1010))));
+}
+
+TEST_P(DocumentStoreTest, BackfillIsSkippedWhenOfflineObserversDisabled) {
+  auto feature_flags_disabled =
+      std::make_unique<FeatureFlags>(FeatureFlagsBuilder(GetTestFeatureFlags())
+                                         .set_enable_offline_observers(false)
+                                         .Build());
+  std::vector<DocumentId> document_ids;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        DocumentStore::Create(
+            &filesystem_, document_store_dir_, &fake_clock_,
+            schema_store_.get(), feature_flags_disabled.get(),
+            /*force_recovery_and_revalidate_documents=*/false,
+            GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionLevel,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionThresholdBytes,
+            protobuf_ports::kDefaultMemLevel,
+            /*initialize_stats=*/nullptr));
+    for (int64_t last_update_timestamp_ms : {1000, 0, 1010}) {
+      DocumentBuilder builder;
+      builder.SetKey("namespace", std::to_string(document_ids.size()))
+          .SetSchema("email");
+      if (last_update_timestamp_ms != 0) {
+        builder.SetLastUpdateTimestampMs(last_update_timestamp_ms);
+      }
+      ICING_ASSERT_OK_AND_ASSIGN(
+          DocumentStore::PutResult put_result,
+          create_result.document_store->Put(
+              CreateDocumentWrapper(builder.Build(), /*num_string_tokens=*/1)));
+      document_ids.push_back(put_result.new_document_id);
+    }
+  }
+
+  // Force the derived files to be regenerated from the document log.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      DocumentStore::Create(
+          &filesystem_, document_store_dir_, &fake_clock_, schema_store_.get(),
+          feature_flags_disabled.get(),
+          /*force_recovery_and_revalidate_documents=*/true,
+          GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+          PortableFileBackedProtoLog<DocumentWrapper>::kDefaultCompressionLevel,
+          PortableFileBackedProtoLog<
+              DocumentWrapper>::kDefaultCompressionThresholdBytes,
+          protobuf_ports::kDefaultMemLevel,
+          /*initialize_stats=*/nullptr));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[0]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1000))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[1]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(0))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(document_ids[2]),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1010))));
+}
+
+TEST_P(DocumentStoreTest, OptimizeIntoKeepsDerivedTimestamps) {
+  std::vector<DocumentId> document_ids;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    for (int64_t last_update_timestamp_ms : {1000, 0, 1010}) {
+      DocumentBuilder builder;
+      builder.SetKey("namespace", std::to_string(document_ids.size()))
+          .SetSchema("email");
+      if (last_update_timestamp_ms != 0) {
+        builder.SetLastUpdateTimestampMs(last_update_timestamp_ms);
+      }
+      ICING_ASSERT_OK_AND_ASSIGN(
+          DocumentStore::PutResult put_result,
+          create_result.document_store->Put(
+              CreateDocumentWrapper(builder.Build(), /*num_string_tokens=*/1)));
+      document_ids.push_back(put_result.new_document_id);
+    }
+  }
+  std::string optimized_dir = document_store_dir_ + "_optimize";
+  ASSERT_TRUE(filesystem_.DeleteDirectoryRecursively(optimized_dir.c_str()));
+  ASSERT_TRUE(filesystem_.CreateDirectoryRecursively(optimized_dir.c_str()));
+  {
+    // Regenerating the derived files fills the 0 entry with 1010.
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        DocumentStore::Create(
+            &filesystem_, document_store_dir_, &fake_clock_,
+            schema_store_.get(), feature_flags_.get(),
+            /*force_recovery_and_revalidate_documents=*/true,
+            GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionLevel,
+            PortableFileBackedProtoLog<
+                DocumentWrapper>::kDefaultCompressionThresholdBytes,
+            protobuf_ports::kDefaultMemLevel,
+            /*initialize_stats=*/nullptr));
+    ICING_ASSERT_OK(create_result.document_store->OptimizeInto(
+        optimized_dir, lang_segmenter_.get(),
+        /*potentially_optimizable_blob_handles=*/
+        std::unordered_set<std::string>()));
+  }
+
+  // The optimized store keeps the derived timestamp, although the document
+  // itself still has none.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, optimized_dir, &fake_clock_,
+                          schema_store_.get()));
+  EXPECT_FALSE(create_result.derived_files_regenerated);
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(0),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1000))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(1),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1010))));
+  EXPECT_THAT(
+      doc_store->GetDocumentAssociatedScoreData(2),
+      IsOkAndHolds(Property(
+          &DocumentAssociatedScoreData::effective_last_update_timestamp_ms,
+          Eq(1010))));
+}
+
+DeletionEvent CreateExpectedDeletionEvent(const std::string& name_space,
+                                          const std::string& uri,
+                                          int64_t deletion_timestamp_ms,
+                                          int64_t last_update_timestamp_ms) {
+  DeletionEvent deletion_event;
+  deletion_event.set_name_space(name_space);
+  deletion_event.set_uri(uri);
+  deletion_event.set_schema("email");
+  deletion_event.set_deletion_timestamp_ms(deletion_timestamp_ms);
+  deletion_event.set_last_update_timestamp_ms(last_update_timestamp_ms);
+  return deletion_event;
+}
+
+TEST_P(DocumentStoreTest, DeletePutsDeletionEvent) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("namespace", "1")
+                               .SetSchema("email")
+                               .SetCreationTimestampMs(1)
+                               .SetLastUpdateTimestampMs(1000)
+                               .Build();
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK(doc_store->Delete("namespace", "1",
+                                    fake_clock_.GetSystemTimeMilliseconds()));
+
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/1000, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(CreateExpectedDeletionEvent(
+                  "namespace", "1", /*deletion_timestamp_ms=*/5000,
+                  /*last_update_timestamp_ms=*/1000)))));
+  EXPECT_THAT(doc_store->last_issued_timestamp_ms(), Eq(5000));
+}
+
+TEST_P(DocumentStoreTest, DeleteByNamespacePutsDeletionEventsInOrder) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  for (const std::string& uri : {"1", "2"}) {
+    ICING_ASSERT_OK(
+        doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                                 .SetKey("namespace", uri)
+                                                 .SetSchema("email")
+                                                 .SetCreationTimestampMs(1)
+                                                 .SetLastUpdateTimestampMs(1000)
+                                                 .Build(),
+                                             /*num_string_tokens=*/1)));
+  }
+
+  // The clock doesn't advance between the deletions, so the second one is
+  // issued the next timestamp.
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK(doc_store->DeleteByNamespace("namespace").status);
+
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/1000, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(
+                  EqualsProto(CreateExpectedDeletionEvent(
+                      "namespace", "1", /*deletion_timestamp_ms=*/5000,
+                      /*last_update_timestamp_ms=*/1000)),
+                  EqualsProto(CreateExpectedDeletionEvent(
+                      "namespace", "2", /*deletion_timestamp_ms=*/5001,
+                      /*last_update_timestamp_ms=*/1000)))));
+}
+
+TEST_P(DocumentStoreTest, DeleteBySchemaTypePutsDeletionEventsInOrder) {
+  // Add a second schema type, whose documents shouldn't be deleted.
+  ICING_ASSERT_OK_AND_ASSIGN(SchemaProto schema,
+                             schema_store_->GetFullSchemaProto());
+  *schema.add_types() = SchemaTypeConfigBuilder().SetType("message").Build();
+  ICING_ASSERT_OK(schema_store_->SetSchema(
+      schema, /*ignore_errors_and_delete_documents=*/false));
+
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  // Put the email documents in different namespaces, since DeleteBySchemaType
+  // deletes across namespaces. Put the message document between them, so that
+  // it's in the middle of the document ids that DeleteBySchemaType iterates
+  // over.
+  for (const auto& [name_space, schema_type] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"namespace1", "email"},
+           {"namespace1", "message"},
+           {"namespace2", "email"}}) {
+    ICING_ASSERT_OK(doc_store->Put(
+        CreateDocumentWrapper(DocumentBuilder()
+                                  .SetKey(name_space, schema_type)
+                                  .SetSchema(schema_type)
+                                  .SetCreationTimestampMs(1)
+                                  .SetLastUpdateTimestampMs(1000)
+                                  .Build(),
+                              /*num_string_tokens=*/1)));
+  }
+
+  // The clock doesn't advance between the deletions, so the second one is
+  // issued the next timestamp.
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  DocumentStore::DeleteByGroupResult group_result =
+      doc_store->DeleteBySchemaType("email");
+  ICING_ASSERT_OK(group_result.status);
+  EXPECT_THAT(group_result.num_docs_deleted, Eq(2));
+
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/1000, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(
+                  EqualsProto(CreateExpectedDeletionEvent(
+                      "namespace1", "email", /*deletion_timestamp_ms=*/5000,
+                      /*last_update_timestamp_ms=*/1000)),
+                  EqualsProto(CreateExpectedDeletionEvent(
+                      "namespace2", "email", /*deletion_timestamp_ms=*/5001,
+                      /*last_update_timestamp_ms=*/1000)))));
+  EXPECT_THAT(doc_store->Get("namespace1", "message"), IsOk());
+}
+
+TEST_P(DocumentStoreTest, ReplacingDocumentDoesNotPutDeletionEvent) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("namespace", "1")
+                               .SetSchema("email")
+                               .SetCreationTimestampMs(1)
+                               .SetLastUpdateTimestampMs(1000)
+                               .Build();
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::PutResult put_result,
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+  ASSERT_TRUE(put_result.was_replacement);
+
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/1000, /*schemas=*/{}),
+              IsOkAndHolds(IsEmpty()));
+}
+
+TEST_P(DocumentStoreTest, NoDeletionEventWhenOfflineObserversDisabled) {
+  auto feature_flags_disabled =
+      std::make_unique<FeatureFlags>(FeatureFlagsBuilder(GetTestFeatureFlags())
+                                         .set_enable_offline_observers(false)
+                                         .Build());
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(DocumentStore::CreateResult create_result,
+                             CreateDocumentStoreWithDeletionStore(
+                                 document_store_dir_, deletion_store.get(),
+                                 feature_flags_disabled.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                               .SetKey("namespace", "1")
+                                               .SetSchema("email")
+                                               .SetCreationTimestampMs(1)
+                                               .Build(),
+                                           /*num_string_tokens=*/1)));
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK(doc_store->Delete("namespace", "1",
+                                    fake_clock_.GetSystemTimeMilliseconds()));
+
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(IsEmpty()));
+}
+
+TEST_P(DocumentStoreTest, PurgeExpiredDocumentsPutsDeletionEvent) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  fake_clock_.SetSystemTimeMilliseconds(100);
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                               .SetKey("namespace", "1")
+                                               .SetSchema("email")
+                                               .SetCreationTimestampMs(100)
+                                               .SetLastUpdateTimestampMs(100)
+                                               .SetTtlMs(1000)
+                                               .Build(),
+                                           /*num_string_tokens=*/1)));
+
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK(doc_store->PurgeExpiredDocuments(
+      fake_clock_.GetSystemTimeMilliseconds()));
+
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/100, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(CreateExpectedDeletionEvent(
+                  "namespace", "1", /*deletion_timestamp_ms=*/5000,
+                  /*last_update_timestamp_ms=*/100)))));
+}
+
+TEST_P(DocumentStoreTest,
+       PurgeExpiredDocumentsDoesNotPutDeletionEventForReplacedDocument) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  fake_clock_.SetSystemTimeMilliseconds(100);
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                               .SetKey("namespace", "1")
+                                               .SetSchema("email")
+                                               .SetCreationTimestampMs(100)
+                                               .SetTtlMs(1000)
+                                               .Build(),
+                                           /*num_string_tokens=*/1)));
+
+  // Replace the document after it expired. The expired document isn't deleted
+  // by the Put, so it is purged afterwards, but its namespace and uri still
+  // exist.
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                               .SetKey("namespace", "1")
+                                               .SetSchema("email")
+                                               .SetCreationTimestampMs(5000)
+                                               .Build(),
+                                           /*num_string_tokens=*/1)));
+  ICING_ASSERT_OK_AND_ASSIGN(DocumentGroupInfo purged,
+                             doc_store->PurgeExpiredDocuments(
+                                 fake_clock_.GetSystemTimeMilliseconds()));
+  ASSERT_THAT(purged.GetTotalNumDocs(), Eq(1));
+
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(IsEmpty()));
+}
+
+TEST_P(DocumentStoreTest, OptimizeIntoReturnsExpiredDocumentDeletionEvents) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  std::string optimized_dir = document_store_dir_ + "_optimize";
+  ASSERT_TRUE(filesystem_.DeleteDirectoryRecursively(optimized_dir.c_str()));
+  ASSERT_TRUE(filesystem_.CreateDirectoryRecursively(optimized_dir.c_str()));
+
+  std::vector<DeletionEvent> expired_document_deletion_events;
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+    std::unique_ptr<DocumentStore> doc_store =
+        std::move(create_result.document_store);
+
+    fake_clock_.SetSystemTimeMilliseconds(100);
+    // Expires.
+    ICING_ASSERT_OK(
+        doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                                 .SetKey("namespace", "1")
+                                                 .SetSchema("email")
+                                                 .SetCreationTimestampMs(100)
+                                                 .SetLastUpdateTimestampMs(100)
+                                                 .SetTtlMs(1000)
+                                                 .Build(),
+                                             /*num_string_tokens=*/1)));
+    // Doesn't expire.
+    ICING_ASSERT_OK(
+        doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                                 .SetKey("namespace", "2")
+                                                 .SetSchema("email")
+                                                 .SetCreationTimestampMs(100)
+                                                 .SetLastUpdateTimestampMs(200)
+                                                 .Build(),
+                                             /*num_string_tokens=*/1)));
+
+    fake_clock_.SetSystemTimeMilliseconds(5000);
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::OptimizeResult optimize_result,
+        doc_store->OptimizeInto(optimized_dir, lang_segmenter_.get(),
+                                /*potentially_optimizable_blob_handles=*/
+                                std::unordered_set<std::string>()));
+
+    // The deletion timestamp is only issued once the caller switches to the
+    // new document store.
+    DeletionEvent expected_deletion_event;
+    expected_deletion_event.set_name_space("namespace");
+    expected_deletion_event.set_uri("1");
+    expected_deletion_event.set_schema("email");
+    expected_deletion_event.set_last_update_timestamp_ms(100);
+    EXPECT_THAT(optimize_result.expired_document_deletion_events,
+                ElementsAre(EqualsProto(expected_deletion_event)));
+    EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/100, /*schemas=*/{}),
+                IsOkAndHolds(IsEmpty()));
+    expired_document_deletion_events =
+        std::move(optimize_result.expired_document_deletion_events);
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(optimized_dir, deletion_store.get(),
+                                           feature_flags_.get()));
+  ICING_ASSERT_OK(
+      create_result.document_store->PutExpiredDocumentDeletionEvents(
+          std::move(expired_document_deletion_events)));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/100, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(CreateExpectedDeletionEvent(
+                  "namespace", "1", /*deletion_timestamp_ms=*/5000,
+                  /*last_update_timestamp_ms=*/100)))));
+}
+
+TEST_P(DocumentStoreTest,
+       OptimizeIntoDoesNotReturnDeletionEventForReplacedExpiredDocument) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+  std::string optimized_dir = document_store_dir_ + "_optimize";
+  ASSERT_TRUE(filesystem_.DeleteDirectoryRecursively(optimized_dir.c_str()));
+  ASSERT_TRUE(filesystem_.CreateDirectoryRecursively(optimized_dir.c_str()));
+
+  fake_clock_.SetSystemTimeMilliseconds(100);
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                               .SetKey("namespace", "1")
+                                               .SetSchema("email")
+                                               .SetCreationTimestampMs(100)
+                                               .SetTtlMs(1000)
+                                               .Build(),
+                                           /*num_string_tokens=*/1)));
+
+  // Replace the document after it expired. The expired document isn't deleted
+  // by the Put, so OptimizeInto drops it, but its namespace and uri still
+  // exist.
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(DocumentBuilder()
+                                               .SetKey("namespace", "1")
+                                               .SetSchema("email")
+                                               .SetCreationTimestampMs(5000)
+                                               .Build(),
+                                           /*num_string_tokens=*/1)));
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::OptimizeResult optimize_result,
+      doc_store->OptimizeInto(optimized_dir, lang_segmenter_.get(),
+                              /*potentially_optimizable_blob_handles=*/
+                              std::unordered_set<std::string>()));
+  EXPECT_THAT(optimize_result.document_id_old_to_new,
+              ElementsAre(kInvalidDocumentId, 0));
+  EXPECT_THAT(optimize_result.expired_document_deletion_events, IsEmpty());
 }
 
 TEST_P(DocumentStoreTest, NonexistentDocumentFilterDataNotFound) {
@@ -8683,6 +9665,408 @@ TEST_P(DocumentStoreTest, GetUri_offlineObserversDisabled) {
   EXPECT_FALSE(filesystem_.DirectoryExists(
       absl_ports::StrCat(document_store_dir_, "/document_id_to_uri_mapper")
           .c_str()));
+}
+
+DocumentWrapper CreateDocumentWithLastUpdateTimestamp(
+    std::string name_space, std::string uri, std::string schema,
+    int64_t last_update_timestamp_ms) {
+  return document_util::CreateDocumentWrapper(
+      DocumentBuilder()
+          .SetKey(std::move(name_space), std::move(uri))
+          .SetSchema(std::move(schema))
+          .SetCreationTimestampMs(last_update_timestamp_ms)
+          .SetLastUpdateTimestampMs(last_update_timestamp_ms)
+          .Build());
+}
+
+DocumentChange MakeDocumentChange(std::string name_space, std::string schema,
+                                  std::string uri,
+                                  int64_t operation_timestamp_ms) {
+  return DocumentChange{.name_space = std::move(name_space),
+                        .schema = std::move(schema),
+                        .uri = std::move(uri),
+                        .operation_timestamp_ms = operation_timestamp_ms};
+}
+
+TEST_P(DocumentStoreTest, GetAddedOrUpdatedDocuments_afterTimestamp) {
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store_.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  // No documents.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentChangeResult result,
+      doc_store->GetAddedOrUpdatedDocuments(
+          /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/10,
+          /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes, IsEmpty());
+  EXPECT_FALSE(result.has_more_changes());
+
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns1", "uri1", "email", /*last_update_timestamp_ms=*/10)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns2", "uri2", "email", /*last_update_timestamp_ms=*/20)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns1", "uri3", "email", /*last_update_timestamp_ms=*/30)));
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/10,
+                  /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns1", "email", "uri1", 10),
+                          MakeDocumentChange("ns2", "email", "uri2", 20),
+                          MakeDocumentChange("ns1", "email", "uri3", 30)));
+  EXPECT_FALSE(result.has_more_changes());
+
+  // timestamp_ms is exclusive.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/10, /*schemas=*/{}, /*max_changes=*/10,
+                  /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns2", "email", "uri2", 20),
+                          MakeDocumentChange("ns1", "email", "uri3", 30)));
+  EXPECT_FALSE(result.has_more_changes());
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/25, /*schemas=*/{}, /*max_changes=*/10,
+                  /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns1", "email", "uri3", 30)));
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/30, /*schemas=*/{}, /*max_changes=*/10,
+                  /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes, IsEmpty());
+  EXPECT_FALSE(result.has_more_changes());
+}
+
+TEST_P(DocumentStoreTest,
+       GetAddedOrUpdatedDocuments_updatedDocumentReturnedOnceWithLatestTime) {
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store_.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri1", "email", /*last_update_timestamp_ms=*/10)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri2", "email", /*last_update_timestamp_ms=*/20)));
+  // Update uri1.
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri1", "email", /*last_update_timestamp_ms=*/30)));
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentChangeResult result,
+      doc_store->GetAddedOrUpdatedDocuments(
+          /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/10,
+          /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "uri2", 20),
+                          MakeDocumentChange("ns", "email", "uri1", 30)));
+}
+
+TEST_P(DocumentStoreTest,
+       GetAddedOrUpdatedDocuments_excludesDeletedAndExpiredDocuments) {
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store_.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "deleted", "email", /*last_update_timestamp_ms=*/10)));
+  ICING_ASSERT_OK(doc_store->Put(
+      document_util::CreateDocumentWrapper(DocumentBuilder()
+                                               .SetKey("ns", "expired")
+                                               .SetSchema("email")
+                                               .SetCreationTimestampMs(20)
+                                               .SetTtlMs(100)
+                                               .SetLastUpdateTimestampMs(20)
+                                               .Build())));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "alive", "email", /*last_update_timestamp_ms=*/30)));
+  ICING_ASSERT_OK(doc_store->Delete("ns", "deleted",
+                                    /*current_time_ms=*/50));
+
+  // At time 50, "expired" hasn't expired yet.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentChangeResult result,
+      doc_store->GetAddedOrUpdatedDocuments(
+          /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/10,
+          /*current_time_ms=*/50));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "expired", 20),
+                          MakeDocumentChange("ns", "email", "alive", 30)));
+
+  // At time 1000, "expired" has expired.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/10,
+                  /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "alive", 30)));
+}
+
+TEST_P(DocumentStoreTest, GetAddedOrUpdatedDocuments_schemaFilter) {
+  SchemaProto schema =
+      SchemaBuilder()
+          .AddType(SchemaTypeConfigBuilder().SetType("email"))
+          .AddType(SchemaTypeConfigBuilder().SetType("message"))
+          .Build();
+  std::string schema_store_dir = schema_store_dir_ + "_custom";
+  filesystem_.DeleteDirectoryRecursively(schema_store_dir.c_str());
+  filesystem_.CreateDirectoryRecursively(schema_store_dir.c_str());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<SchemaStore> schema_store,
+      SchemaStore::Create(&filesystem_, schema_store_dir, &fake_clock_,
+                          feature_flags_.get()));
+  ICING_ASSERT_OK(schema_store->SetSchema(
+      schema, /*ignore_errors_and_delete_documents=*/false));
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "email1", "email", /*last_update_timestamp_ms=*/10)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "message1", "message", /*last_update_timestamp_ms=*/20)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "email2", "email", /*last_update_timestamp_ms=*/30)));
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentChangeResult result,
+      doc_store->GetAddedOrUpdatedDocuments(
+          /*timestamp_ms=*/0, /*schemas=*/{"message"}, /*max_changes=*/10,
+          /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "message", "message1", 20)));
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/0, /*schemas=*/{"email", "nonexistent"},
+                  /*max_changes=*/10, /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "email1", 10),
+                          MakeDocumentChange("ns", "email", "email2", 30)));
+
+  // A filter of only nonexistent schema types matches nothing.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/0, /*schemas=*/{"nonexistent"},
+                  /*max_changes=*/10, /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes, IsEmpty());
+  EXPECT_FALSE(result.has_more_changes());
+}
+
+TEST_P(DocumentStoreTest, GetAddedOrUpdatedDocuments_pagination) {
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store_.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri1", "email", /*last_update_timestamp_ms=*/10)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri2", "email", /*last_update_timestamp_ms=*/20)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri3", "email", /*last_update_timestamp_ms=*/20)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri4", "email", /*last_update_timestamp_ms=*/30)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri5", "email", /*last_update_timestamp_ms=*/40)));
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "deleted", "email", /*last_update_timestamp_ms=*/50)));
+  ICING_ASSERT_OK(doc_store->Delete("ns", "deleted",
+                                    /*current_time_ms=*/1000));
+
+  // The page size is strictly respected, so the first page ends at uri2 even
+  // though uri3 shares its timestamp.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentChangeResult result,
+      doc_store->GetAddedOrUpdatedDocuments(
+          /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/2,
+          /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "uri1", 10),
+                          MakeDocumentChange("ns", "email", "uri2", 20)));
+  EXPECT_THAT(result.next_change_timestamp_ms, Optional(20));
+
+  // Re-fetching timestamp 20 returns uri2 again along with uri3.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/19, /*schemas=*/{}, /*max_changes=*/2,
+                  /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "uri2", 20),
+                          MakeDocumentChange("ns", "email", "uri3", 20)));
+  EXPECT_THAT(result.next_change_timestamp_ms, Optional(30));
+
+  // The deleted document after uri5 doesn't count as a remaining change.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/20, /*schemas=*/{}, /*max_changes=*/2,
+                  /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "uri4", 30),
+                          MakeDocumentChange("ns", "email", "uri5", 40)));
+  EXPECT_FALSE(result.has_more_changes());
+}
+
+TEST_P(DocumentStoreTest, GetAddedOrUpdatedDocuments_persistsAcrossReopen) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    std::unique_ptr<DocumentStore> doc_store =
+        std::move(create_result.document_store);
+    ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+        "ns", "uri1", "email", /*last_update_timestamp_ms=*/10)));
+    ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+        "ns", "uri2", "email", /*last_update_timestamp_ms=*/20)));
+    ICING_ASSERT_OK(doc_store->PersistToDisk(PersistType::FULL));
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store_.get()));
+  EXPECT_FALSE(create_result.derived_files_regenerated);
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentChangeResult result,
+      doc_store->GetAddedOrUpdatedDocuments(
+          /*timestamp_ms=*/10, /*schemas=*/{}, /*max_changes=*/10,
+          /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "uri2", 20)));
+}
+
+TEST_P(DocumentStoreTest,
+       GetAddedOrUpdatedDocuments_afterRegenerateDerivedFiles) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    std::unique_ptr<DocumentStore> doc_store =
+        std::move(create_result.document_store);
+    ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+        "ns", "uri1", "email", /*last_update_timestamp_ms=*/10)));
+    ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+        "ns", "uri2", "email", /*last_update_timestamp_ms=*/20)));
+    ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+        "ns", "uri3", "email", /*last_update_timestamp_ms=*/30)));
+    ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+        "ns", "uri4", "email", /*last_update_timestamp_ms=*/40)));
+    ICING_ASSERT_OK(doc_store->Delete("ns", "uri3",
+                                      /*current_time_ms=*/1000));
+    ICING_ASSERT_OK(doc_store->PersistToDisk(PersistType::FULL));
+  }
+
+  // Corrupt the header checksum to force RegenerateDerivedFiles on startup.
+  CorruptDocStoreHeaderChecksumFile();
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store_.get()));
+  EXPECT_TRUE(create_result.derived_files_regenerated);
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentChangeResult result,
+      doc_store->GetAddedOrUpdatedDocuments(
+          /*timestamp_ms=*/15, /*schemas=*/{}, /*max_changes=*/10,
+          /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes,
+              ElementsAre(MakeDocumentChange("ns", "email", "uri2", 20),
+                          MakeDocumentChange("ns", "email", "uri4", 40)));
+  EXPECT_FALSE(result.has_more_changes());
+}
+
+TEST_P(DocumentStoreTest, GetAddedOrUpdatedDocuments_zeroMaxChanges) {
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store_.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  // No changes at all.
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentChangeResult result,
+      doc_store->GetAddedOrUpdatedDocuments(
+          /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/0,
+          /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes, IsEmpty());
+  EXPECT_FALSE(result.has_more_changes());
+
+  // No changes are returned, but there are more changes.
+  ICING_ASSERT_OK(doc_store->Put(CreateDocumentWithLastUpdateTimestamp(
+      "ns", "uri1", "email", /*last_update_timestamp_ms=*/10)));
+  ICING_ASSERT_OK_AND_ASSIGN(
+      result, doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/0,
+                  /*current_time_ms=*/1000));
+  EXPECT_THAT(result.changes, IsEmpty());
+  EXPECT_THAT(result.next_change_timestamp_ms, Optional(10));
+}
+
+TEST_P(DocumentStoreTest, GetAddedOrUpdatedDocuments_negativeMaxChanges) {
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                          schema_store_.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  EXPECT_THAT(doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/-1,
+                  /*current_time_ms=*/1000),
+              StatusIs(libtextclassifier3::StatusCode::INVALID_ARGUMENT));
+}
+
+TEST_P(DocumentStoreTest, GetAddedOrUpdatedDocuments_offlineObserversDisabled) {
+  FeatureFlags feature_flags = FeatureFlagsBuilder(*feature_flags_)
+                                   .set_enable_offline_observers(false)
+                                   .Build();
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      DocumentStore::Create(
+          &filesystem_, document_store_dir_, &fake_clock_, schema_store_.get(),
+          &feature_flags,
+          /*force_recovery_and_revalidate_documents=*/false,
+          GetParam().pre_mapping_fbv, GetParam().use_persistent_hash_map,
+          PortableFileBackedProtoLog<DocumentWrapper>::kDefaultCompressionLevel,
+          PortableFileBackedProtoLog<
+              DocumentWrapper>::kDefaultCompressionThresholdBytes,
+          protobuf_ports::kDefaultMemLevel,
+          /*initialize_stats=*/nullptr));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  EXPECT_THAT(doc_store->GetAddedOrUpdatedDocuments(
+                  /*timestamp_ms=*/0, /*schemas=*/{}, /*max_changes=*/10,
+                  /*current_time_ms=*/1000),
+              StatusIs(libtextclassifier3::StatusCode::FAILED_PRECONDITION));
 }
 
 INSTANTIATE_TEST_SUITE_P(

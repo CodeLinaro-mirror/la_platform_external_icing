@@ -10,8 +10,10 @@ import com.google.android.icing.proto.DeleteByNamespaceResultProto;
 import com.google.android.icing.proto.DeleteByQueryResultProto;
 import com.google.android.icing.proto.DeleteBySchemaTypeResultProto;
 import com.google.android.icing.proto.DeleteResultProto;
+import com.google.android.icing.proto.DocumentChangeResponseProto;
 import com.google.android.icing.proto.DocumentProto;
 import com.google.android.icing.proto.GetAllNamespacesResultProto;
+import com.google.android.icing.proto.GetDocumentChangesRequestProto;
 import com.google.android.icing.proto.GetNextPageRequestProto;
 import com.google.android.icing.proto.GetOptimizeInfoResultProto;
 import com.google.android.icing.proto.GetResultProto;
@@ -46,6 +48,27 @@ import java.io.Closeable;
 
 /** A common user-facing interface to expose the functionalities provided by Icing Library. */
 public interface IcingSearchEngineInterface extends Closeable {
+  /** The environment that an implementation runs in and persists its data in. */
+  enum Environment {
+    /** Runs in the same environment as its caller. The persisted data is not isolated from it. */
+    NOT_ISOLATED,
+    /**
+     * Runs in an environment that is isolated from its caller. The data of all users is persisted
+     * in storage that is shared inside the isolated environment.
+     */
+    ISOLATED,
+    /**
+     * Runs in an environment that is isolated from its caller. The data of each user is persisted
+     * in separate encrypted storage that is bound to that user.
+     */
+    ISOLATED_WITH_PER_USER_STORAGE,
+  }
+
+  /** Returns the environment that this implementation runs in and persists its data in. */
+  default Environment getEnvironment() {
+    return Environment.NOT_ISOLATED;
+  }
+
   /**
    * Initializes the current IcingSearchEngine implementation.
    *
@@ -126,6 +149,18 @@ public interface IcingSearchEngineInterface extends Closeable {
   GetAllNamespacesResultProto getAllNamespaces();
 
   /**
+   * Gets the documents that were added, updated or deleted after the timestamp in the request's
+   * page token, grouped by namespace and schema type.
+   *
+   * <p>Results are paginated. If {@code has_more_changes} is true in the response, call this
+   * again with the response's {@code next_page_token} to get the next page.
+   */
+  default DocumentChangeResponseProto getDocumentChanges(
+      GetDocumentChangesRequestProto getDocumentChangesRequest) {
+    throw new UnsupportedOperationException("getDocumentChanges is not supported.");
+  }
+
+  /**
    * Searches over the documents.
    *
    * <p>Documents need to be retrieved on the following {@link #getNextPage} calls on the returned
@@ -191,7 +226,8 @@ public interface IcingSearchEngineInterface extends Closeable {
 
   /**
    * Marks the blob is committed along with its blob key. The blob key is persisted as-is, so the
-   * caller must not pass plaintext key material.
+   * caller must not pass plaintext key material unless {@link #getEnvironment()} returns {@link
+   * Environment#ISOLATED_WITH_PER_USER_STORAGE}.
    */
   default BlobProto commitEncryptedBlob(
       PropertyProto.BlobHandleProto blobHandle, BlobKeyProto blobKey) {
@@ -204,6 +240,18 @@ public interface IcingSearchEngineInterface extends Closeable {
    */
   default BlobProto getBlobKey(PropertyProto.BlobHandleProto blobHandle) {
     throw new UnsupportedOperationException("getBlobKey is not supported.");
+  }
+
+  /**
+   * Re-wraps the encryption key of a committed blob to the given server public key after verifying
+   * the server attestation. Only implementations that can verify the attestation, such as the
+   * isolated storage pVM, support this.
+   */
+  default BlobProto rewrapBlobKey(
+      PropertyProto.BlobHandleProto blobHandle,
+      byte[] serverPublicKey,
+      byte[] serverAttestation) {
+    throw new UnsupportedOperationException("rewrapBlobKey is not supported.");
   }
 
   /** Gets all the blob info from the blob store. */
