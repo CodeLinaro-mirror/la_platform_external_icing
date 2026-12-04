@@ -26,6 +26,7 @@
 #include "icing/text_classifier/lib3/utils/base/statusor.h"
 #include "icing/absl_ports/canonical_errors.h"
 #include "icing/absl_ports/str_cat.h"
+#include "icing/absl_ports/str_join.h"
 #include "icing/proto/document.pb.h"
 #include "icing/proto/search.pb.h"
 #include "icing/proto/term.pb.h"
@@ -207,6 +208,14 @@ CharacterIterator FindMatchEnd(const Normalizer& normalizer, const Token& token,
 
 class TokenMatcher {
  public:
+  explicit TokenMatcher(
+      const std::unordered_set<std::string>& unrestricted_query_terms,
+      const std::unordered_set<std::string>& restricted_query_terms,
+      const Normalizer& normalizer)
+      : unrestricted_query_terms_(unrestricted_query_terms),
+        restricted_query_terms_(restricted_query_terms),
+        normalizer_(normalizer) {}
+
   virtual ~TokenMatcher() = default;
 
   // Returns a CharacterIterator pointing just past the end of the substring in
@@ -219,6 +228,78 @@ class TokenMatcher {
   // Ex. With an exact matcher, query terms=["foo","bar"] and token.text="bar",
   // Matches will return a CharacterIterator(u8:3, u16:3, u32:3).
   virtual CharacterIterator Matches(const Token& token) const = 0;
+
+ protected:
+  const std::string* FindQueryTerm(const std::string& term) const {
+    auto itr = unrestricted_query_terms_.find(term);
+    if (itr != unrestricted_query_terms_.end()) {
+      return &(*itr);
+    }
+    itr = restricted_query_terms_.find(term);
+    if (itr != restricted_query_terms_.end()) {
+      return &(*itr);
+    }
+    return nullptr;
+  }
+
+  CharacterIterator MatchesPinyin(const Token& token,
+                                  std::string_view pinyin_term,
+                                  bool is_prefix_section) const {
+    std::vector<std::string_view> syllables =
+        absl_ports::StrSplit(pinyin_term, " ");
+    if (!is_prefix_section) {
+      for (const std::string& candidate :
+           {std::string(pinyin_term), absl_ports::StrCatPieces(syllables)}) {
+        if (const std::string* query_term = FindQueryTerm(candidate)) {
+          CharacterIterator match_end =
+              FindMatchEnd(normalizer_, token, *query_term);
+          if (match_end.is_valid() &&
+              match_end.utf8_index() == token.text.length()) {
+            return match_end;
+          }
+        }
+      }
+      return CharacterIterator();
+    }
+
+    std::string spaced_prefix;
+    std::string continuous_prefix;
+    for (std::string_view syllable : syllables) {
+      if (syllable.empty()) {
+        continue;
+      }
+      if (!spaced_prefix.empty()) {
+        absl_ports::StrAppend(&spaced_prefix, " ");
+      }
+      absl_ports::StrAppend(&spaced_prefix, syllable);
+      absl_ports::StrAppend(&continuous_prefix, syllable);
+      for (const std::string& candidate : {spaced_prefix, continuous_prefix}) {
+        if (const std::string* query_term = FindQueryTerm(candidate)) {
+          CharacterIterator match_end =
+              FindMatchEnd(normalizer_, token, *query_term);
+          if (match_end.is_valid() && match_end.utf8_index() > 0) {
+            return match_end;
+          }
+        }
+      }
+    }
+    return CharacterIterator();
+  }
+
+  const std::unordered_set<std::string>& unrestricted_query_terms() const {
+    return unrestricted_query_terms_;
+  }
+
+  const std::unordered_set<std::string>& restricted_query_terms() const {
+    return restricted_query_terms_;
+  }
+
+  const Normalizer& normalizer() const { return normalizer_; }
+
+ private:
+  const std::unordered_set<std::string>& unrestricted_query_terms_;
+  const std::unordered_set<std::string>& restricted_query_terms_;
+  const Normalizer& normalizer_;
 };
 
 class TokenMatcherExact : public TokenMatcher {
@@ -226,30 +307,28 @@ class TokenMatcherExact : public TokenMatcher {
   explicit TokenMatcherExact(
       const std::unordered_set<std::string>& unrestricted_query_terms,
       const std::unordered_set<std::string>& restricted_query_terms,
-      const Normalizer& normalizer)
-      : unrestricted_query_terms_(unrestricted_query_terms),
-        restricted_query_terms_(restricted_query_terms),
-        normalizer_(normalizer) {}
+      const Normalizer& normalizer, bool is_prefix_section)
+      : TokenMatcher(unrestricted_query_terms, restricted_query_terms,
+                     normalizer),
+        is_prefix_section_(is_prefix_section) {}
 
   CharacterIterator Matches(const Token& token) const override {
     Normalizer::NormalizedTerm normalized_term =
-        NormalizeToken(normalizer_, token);
-    auto itr = unrestricted_query_terms_.find(normalized_term.text);
-    if (itr == unrestricted_query_terms_.end()) {
-      itr = restricted_query_terms_.find(normalized_term.text);
+        NormalizeToken(normalizer(), token);
+    if (const std::string* query_term = FindQueryTerm(normalized_term.text)) {
+      return FindMatchEnd(normalizer(), token, *query_term);
     }
-    if (itr != unrestricted_query_terms_.end() &&
-        itr != restricted_query_terms_.end()) {
-      return FindMatchEnd(normalizer_, token, *itr);
+
+    if (normalized_term.pinyin_term.has_value()) {
+      return MatchesPinyin(token, *normalized_term.pinyin_term,
+                           is_prefix_section_);
     }
 
     return CharacterIterator();
   }
 
  private:
-  const std::unordered_set<std::string>& unrestricted_query_terms_;
-  const std::unordered_set<std::string>& restricted_query_terms_;
-  const Normalizer& normalizer_;
+  bool is_prefix_section_;
 };
 
 class TokenMatcherPrefix : public TokenMatcher {
@@ -258,45 +337,54 @@ class TokenMatcherPrefix : public TokenMatcher {
       const std::unordered_set<std::string>& unrestricted_query_terms,
       const std::unordered_set<std::string>& restricted_query_terms,
       const Normalizer& normalizer)
-      : unrestricted_query_terms_(unrestricted_query_terms),
-        restricted_query_terms_(restricted_query_terms),
-        normalizer_(normalizer) {}
+      : TokenMatcher(unrestricted_query_terms, restricted_query_terms,
+                     normalizer) {}
 
   CharacterIterator Matches(const Token& token) const override {
     Normalizer::NormalizedTerm normalized_term =
-        NormalizeToken(normalizer_, token);
-    for (const std::string& query_term : unrestricted_query_terms_) {
-      if (query_term.length() <= normalized_term.text.length() &&
-          normalized_term.text.compare(0, query_term.length(), query_term) ==
-              0) {
-        return FindMatchEnd(normalizer_, token, query_term);
+        NormalizeToken(normalizer(), token);
+    auto check_prefix = [&](const std::string& candidate) -> CharacterIterator {
+      auto test_query = [&](const std::string& query_term) {
+        return query_term.length() <= candidate.length() &&
+               candidate.compare(0, query_term.length(), query_term) == 0;
+      };
+      for (const std::string& query_term : unrestricted_query_terms()) {
+        if (test_query(query_term)) {
+          return FindMatchEnd(normalizer(), token, query_term);
+        }
       }
-    }
-    for (const std::string& query_term : restricted_query_terms_) {
-      if (query_term.length() <= normalized_term.text.length() &&
-          normalized_term.text.compare(0, query_term.length(), query_term) ==
-              0) {
-        return FindMatchEnd(normalizer_, token, query_term);
+      for (const std::string& query_term : restricted_query_terms()) {
+        if (test_query(query_term)) {
+          return FindMatchEnd(normalizer(), token, query_term);
+        }
       }
+      return CharacterIterator();
+    };
+
+    CharacterIterator match_end = check_prefix(normalized_term.text);
+    if (match_end.is_valid() && match_end.utf8_index() > 0) {
+      return match_end;
     }
+
+    if (normalized_term.pinyin_term.has_value()) {
+      return MatchesPinyin(token, *normalized_term.pinyin_term,
+                           /*is_prefix_section=*/true);
+    }
+
     return CharacterIterator();
   }
-
- private:
-  const std::unordered_set<std::string>& unrestricted_query_terms_;
-  const std::unordered_set<std::string>& restricted_query_terms_;
-  const Normalizer& normalizer_;
 };
 
 libtextclassifier3::StatusOr<std::unique_ptr<TokenMatcher>> CreateTokenMatcher(
     TermMatchType::Code match_type,
     const std::unordered_set<std::string>& unrestricted_query_terms,
     const std::unordered_set<std::string>& restricted_query_terms,
-    const Normalizer& normalizer) {
+    const Normalizer& normalizer, bool is_prefix_section) {
   switch (match_type) {
     case TermMatchType::EXACT_ONLY:
-      return std::make_unique<TokenMatcherExact>(
-          unrestricted_query_terms, restricted_query_terms, normalizer);
+      return std::make_unique<TokenMatcherExact>(unrestricted_query_terms,
+                                                 restricted_query_terms,
+                                                 normalizer, is_prefix_section);
     case TermMatchType::PREFIX:
       return std::make_unique<TokenMatcherPrefix>(
           unrestricted_query_terms, restricted_query_terms, normalizer);
@@ -890,7 +978,9 @@ SnippetProto SnippetRetriever::RetrieveSnippet(
       // These will be null for other types (i.e. vector)
       libtextclassifier3::StatusOr<std::unique_ptr<TokenMatcher>> matcher_or =
           CreateTokenMatcher(section_match_type, unrestricted_set,
-                             restricted_set, normalizer_);
+                             restricted_set, normalizer_,
+                             /*is_prefix_section=*/metadata->term_match_type ==
+                                 TermMatchType::PREFIX);
       if (!matcher_or.ok()) {
         // If we couldn't create the matcher properly, just skip this section.
         continue;
