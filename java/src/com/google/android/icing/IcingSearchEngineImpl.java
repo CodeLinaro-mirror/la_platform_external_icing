@@ -150,6 +150,12 @@ public class IcingSearchEngineImpl implements Closeable {
   }
 
   @Nullable
+  public byte[] getDocumentChanges(@NonNull byte[] getDocumentChangesRequestBytes) {
+    throwIfClosed();
+    return nativeGetDocumentChanges(this, getDocumentChangesRequestBytes);
+  }
+
+  @Nullable
   public byte[] search(
       @NonNull byte[] searchSpecBytes,
       @NonNull byte[] scoringSpecBytes,
@@ -220,6 +226,19 @@ public class IcingSearchEngineImpl implements Closeable {
   public byte[] commitBlob(@NonNull byte[] blobHandleBytes) {
     throwIfClosed();
     return nativeCommitBlob(this, blobHandleBytes);
+  }
+
+  @NonNull
+  public byte[] commitEncryptedBlob(
+      @NonNull byte[] blobHandleBytes, @NonNull byte[] blobKeyBytes) {
+    throwIfClosed();
+    return nativeCommitEncryptedBlob(this, blobHandleBytes, blobKeyBytes);
+  }
+
+  @NonNull
+  public byte[] getBlobKey(@NonNull byte[] blobHandleBytes) {
+    throwIfClosed();
+    return nativeGetBlobKey(this, blobHandleBytes);
   }
 
   @NonNull
@@ -384,6 +403,9 @@ public class IcingSearchEngineImpl implements Closeable {
 
   private static native byte[] nativeGetAllNamespaces(IcingSearchEngineImpl instance);
 
+  private static native byte[] nativeGetDocumentChanges(
+      IcingSearchEngineImpl instance, byte[] getDocumentChangesRequestBytes);
+
   private static native byte[] nativeSearch(
       IcingSearchEngineImpl instance,
       byte[] searchSpecBytes,
@@ -417,6 +439,12 @@ public class IcingSearchEngineImpl implements Closeable {
       IcingSearchEngineImpl instance, byte[] blobHandleBytes);
 
   private static native byte[] nativeCommitBlob(
+      IcingSearchEngineImpl instance, byte[] blobHandleBytes);
+
+  private static native byte[] nativeCommitEncryptedBlob(
+      IcingSearchEngineImpl instance, byte[] blobHandleBytes, byte[] blobKeyBytes);
+
+  private static native byte[] nativeGetBlobKey(
       IcingSearchEngineImpl instance, byte[] blobHandleBytes);
 
   private static native byte[] nativeGetAllBlobInfos(IcingSearchEngineImpl instance);

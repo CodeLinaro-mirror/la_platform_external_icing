@@ -14,8 +14,6 @@
 
 #include "icing/transform/icu/icu-normalizer.h"
 
-#include "icing/transform/normalizer-options.h"
-
 #include <cctype>
 #include <cstdint>
 #include <memory>
@@ -27,6 +25,7 @@
 #include "icing/text_classifier/lib3/utils/base/statusor.h"
 #include "icing/absl_ports/canonical_errors.h"
 #include "icing/absl_ports/str_cat.h"
+#include "icing/transform/normalizer-options.h"
 #include "icing/transform/normalizer.h"
 #include "icing/util/character-iterator.h"
 #include "icing/util/i18n-utils.h"
@@ -37,6 +36,7 @@
 #include "unicode/uscript.h"
 #include "unicode/ustring.h"
 #include "unicode/utrans.h"
+#include "unicode/utypes.h"
 
 namespace icing {
 namespace lib {
@@ -136,12 +136,15 @@ std::u16string BuildIcuNormalizerRules(
   return std::move(rules_utf16_or).ValueOrDie();
 }
 
+bool IsHanzi(UChar32 c) {
+  UErrorCode status = U_ZERO_ERROR;
+  return uscript_getScript(c, &status) == USCRIPT_HAN && U_SUCCESS(status);
+}
+
 bool HasHanzi(std::string_view text) {
   CharacterIterator itr(text);
   while (itr.utf8_index() < text.length()) {
-    UChar32 c = itr.GetCurrentChar();
-    UErrorCode status = U_ZERO_ERROR;
-    if (uscript_getScript(c, &status) == USCRIPT_HAN) {
+    if (IsHanzi(itr.GetCurrentChar())) {
       return true;
     }
     itr.AdvanceToUtf32(itr.utf32_index() + 1);
@@ -428,6 +431,87 @@ IcuNormalizer::TermTransformer::FindNormalizedNonLatinMatchEndPosition(
   return char_itr;
 }
 
+CharacterIterator IcuNormalizer::TermTransformer::FindPinyinMatchEndPosition(
+    std::string_view term, CharacterIterator char_itr,
+    std::string_view pinyin_query) const {
+  CharacterIterator query_char_itr(pinyin_query);
+  UErrorCode status = U_ZERO_ERROR;
+
+  constexpr int kUtf16CharBufferLength = 16;
+  UChar c16[kUtf16CharBufferLength];
+  int32_t c16_length;
+  int32_t limit;
+
+  constexpr int kCharBufferLength = 32;
+  char normalized_buffer[kCharBufferLength];
+  int32_t c8_length;
+  while (char_itr.utf8_index() < term.length() &&
+         query_char_itr.utf8_index() < pinyin_query.length()) {
+    // Skip any whitespace in query to align space-separated syllables.
+    while (query_char_itr.utf8_index() < pinyin_query.length() &&
+           pinyin_query[query_char_itr.utf8_index()] == ' ') {
+      query_char_itr.AdvanceToUtf8(query_char_itr.utf8_index() + 1);
+    }
+    if (query_char_itr.utf8_index() >= pinyin_query.length()) {
+      break;
+    }
+
+    UChar32 c = char_itr.GetCurrentChar();
+    if (!IsHanzi(c)) {
+      break;
+    }
+    int c_length = i18n_utils::GetUtf8Length(c);
+    u_strFromUTF8(c16, kUtf16CharBufferLength, &c16_length,
+                  term.data() + char_itr.utf8_index(),
+                  /*srcLength=*/c_length, &status);
+    if (U_FAILURE(status)) {
+      break;
+    }
+
+    limit = c16_length;
+    utrans_transUChars(u_transliterator_, c16, &c16_length,
+                       kUtf16CharBufferLength,
+                       /*start=*/0, &limit, &status);
+    if (U_FAILURE(status)) {
+      break;
+    }
+
+    u_strToUTF8(normalized_buffer, kCharBufferLength, &c8_length, c16,
+                c16_length, &status);
+    if (U_FAILURE(status)) {
+      break;
+    }
+
+    // Trim any leading or trailing spaces in the transformed buffer.
+    int norm_start = 0;
+    while (norm_start < c8_length && normalized_buffer[norm_start] == ' ') {
+      ++norm_start;
+    }
+    int norm_end = c8_length;
+    while (norm_end > norm_start && normalized_buffer[norm_end - 1] == ' ') {
+      --norm_end;
+    }
+    int effective_length = norm_end - norm_start;
+
+    for (int i = 0; i < effective_length; ++i) {
+      if (query_char_itr.utf8_index() + i >= pinyin_query.length() ||
+          normalized_buffer[norm_start + i] !=
+              pinyin_query[query_char_itr.utf8_index() + i]) {
+        // Query term ended mid-syllable or mismatched. Only complete syllable
+        // matches are valid for Pinyin, so do not include this character.
+        return char_itr;
+      }
+    }
+    query_char_itr.AdvanceToUtf8(query_char_itr.utf8_index() +
+                                 effective_length);
+    char_itr.AdvanceToUtf32(char_itr.utf32_index() + 1);
+  }
+  if (U_FAILURE(status)) {
+    ICING_LOG(WARNING) << "Failed to transliterate UTF8 Hanzi term: " << term;
+  }
+  return char_itr;
+}
+
 CharacterIterator IcuNormalizer::FindNormalizedMatchEndPosition(
     std::string_view term, std::string_view normalized_term) const {
   UErrorCode status = U_ZERO_ERROR;
@@ -448,8 +532,17 @@ CharacterIterator IcuNormalizer::FindNormalizedMatchEndPosition(
   // portion.
   std::string_view rest_normalized_term =
       normalized_term.substr(normalized_char_itr.utf8_index());
-  return term_transformer_->FindNormalizedNonLatinMatchEndPosition(
-      term, char_itr, rest_normalized_term);
+  CharacterIterator match_end =
+      term_transformer_->FindNormalizedNonLatinMatchEndPosition(
+          term, char_itr, rest_normalized_term);
+  if (match_end.utf8_index() > char_itr.utf8_index()) {
+    return match_end;
+  }
+  if (pinyin_transformer_ != nullptr) {
+    return pinyin_transformer_->FindPinyinMatchEndPosition(
+        term, char_itr, rest_normalized_term);
+  }
+  return match_end;
 }
 
 }  // namespace lib

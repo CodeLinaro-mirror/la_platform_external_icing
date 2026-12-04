@@ -49,8 +49,9 @@ namespace {
 //   1. Full Pinyin term with spaces (e.g. "yi xin yi yi").
 //   2. Continuous Pinyin without spaces (e.g. "yixinyiyi").
 //   3. If `term_match_type` is `TermMatchType::PREFIX`, individual Pinyin
-//      syllables (e.g. "yi", "xin") and cumulative syllable prefixes (e.g.
-//      "yi", "yi xin", "yi xin yi") so syllable-boundary queries can match when
+//      syllables (e.g. "yi", "xin") and cumulative syllable prefixes both
+//      space-separated (e.g. "yi", "yi xin", "yi xin yi") and continuous (e.g.
+//      "yi", "yixin", "yixinyi") so syllable-boundary queries can match when
 //      buffered with `TermMatchType::EXACT_ONLY`.
 void GeneratePinyinTerms(std::string_view pinyin_text,
                          TermMatchType::Code term_match_type,
@@ -72,23 +73,27 @@ void GeneratePinyinTerms(std::string_view pinyin_text,
   add_term(absl_ports::StrCatPieces(syllables));
 
   // 3. Individual Pinyin syllables (e.g. "mei", "tian") and cumulative syllable
-  // prefixes (e.g. "yi", "yi xin", "yi xin yi" for "yi xin yi yi"), added only
+  // prefixes, both space-separated (e.g. "yi", "yi xin", "yi xin yi") and
+  // continuous (e.g. "yi", "yixin", "yixinyi" for "yi xin yi yi"), added only
   // for PREFIX sections.
   if (term_match_type == TermMatchType::PREFIX) {
     for (std::string_view syllable : syllables) {
       add_term(std::string(syllable));
     }
-    std::string prefix;
+    std::string spaced_prefix;
+    std::string continuous_prefix;
     for (size_t i = 0; i + 1 < syllables.size(); ++i) {
       if (syllables[i].empty()) {
         continue;
       }
-      if (prefix.empty()) {
-        prefix = std::string(syllables[i]);
+      if (spaced_prefix.empty()) {
+        spaced_prefix = std::string(syllables[i]);
       } else {
-        absl_ports::StrAppend(&prefix, " ", syllables[i]);
+        absl_ports::StrAppend(&spaced_prefix, " ", syllables[i]);
       }
-      add_term(prefix);
+      absl_ports::StrAppend(&continuous_prefix, syllables[i]);
+      add_term(spaced_prefix);
+      add_term(continuous_prefix);
     }
   }
 }
