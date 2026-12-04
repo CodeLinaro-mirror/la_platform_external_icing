@@ -560,6 +560,130 @@ TEST_F(IcuNormalizerTest, HanziToPinyinTransliterationDisabledByDefault) {
               EqualsNormalizedTerm("学习"));
 }
 
+TEST_F(IcuNormalizerTest, HanziToPinyinMatchEndPosition) {
+  // Full pinyin with spaces
+  std::string term = "每天";
+  CharacterIterator match_end =
+      normalizer_->FindNormalizedMatchEndPosition(term, "mei tian");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每天"));
+
+  // Continuous pinyin without spaces
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "meitian");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每天"));
+
+  // Single syllable exact match
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "mei");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每"));
+
+  // Incomplete syllable (1 letter) does not match
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "m");
+  EXPECT_THAT(match_end.utf8_index(), Eq(0));
+
+  // Incomplete syllable (2 letters) does not match
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "me");
+  EXPECT_THAT(match_end.utf8_index(), Eq(0));
+
+  // Prefix crossing syllable boundary with incomplete second syllable matches
+  // only the first complete syllable ("每")
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "meit");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每"));
+
+  // Mixed English and Hanzi
+  term = "Hello 每天 World";
+  match_end =
+      normalizer_->FindNormalizedMatchEndPosition(term, "hello mei tian");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("Hello 每天"));
+
+  // Edge Case: Empty term
+  term = "";
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "mei");
+  EXPECT_THAT(match_end.utf8_index(), Eq(0));
+
+  // Edge Case: Empty query
+  term = "每天";
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "");
+  EXPECT_THAT(match_end.utf8_index(), Eq(0));
+
+  // Edge Case: Completely non-matching query
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "beijing");
+  EXPECT_THAT(match_end.utf8_index(), Eq(0));
+
+  // Edge Case: Query longer than term's transliteration
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "meitianduo");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每天"));
+
+  // Edge Case: Query with multiple spaces between syllables
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "mei   tian");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每天"));
+
+  // Edge Case: Four-character Chinese phrase ("一心一意" -> "yi xin yi yi")
+  term = "一心一意";
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "yixinyiyi");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("一心一意"));
+
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "yi xin yi yi");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("一心一意"));
+
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "yi");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("一"));
+
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "yixin");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("一心"));
+
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "yixiny");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("一心"));
+
+  // Edge Case: Latin text with Pinyin normalizer enabled still matches
+  // correctly
+  term = "café world";
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "cafe");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("café"));
+
+  // Edge Case: Canonical Hanzi query when Pinyin normalizer is enabled
+  term = "每天";
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "每");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每"));
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "每天");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每天"));
+
+  // Edge Case: Pinyin with umlauts/diacritics ("女" -> "nü" -> "nu",
+  // "绿" -> "lü" -> "lu")
+  term = "绿色";
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "lu");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("绿"));
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "luse");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("绿色"));
+
+  // Edge Case: Trailing spaces in Pinyin query
+  term = "每天";
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "mei   ");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每"));
+
+  // Edge Case: When Pinyin normalization is disabled, Pinyin queries do not
+  // match Hanzi, while Hanzi queries still match.
+  NormalizerOptions default_options(/*max_term_byte_size=*/1024);
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<Normalizer> default_normalizer,
+                             normalizer_factory::Create(default_options));
+  match_end = default_normalizer->FindNormalizedMatchEndPosition("每天", "mei");
+  EXPECT_THAT(match_end.utf8_index(), Eq(0));
+  match_end = default_normalizer->FindNormalizedMatchEndPosition("每天", "每");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每"));
+}
+
+TEST_F(IcuNormalizerTest, PinyinMatchEndPositionStopsAtNonHanzi) {
+  // Trailing Latin characters after Hanzi are not matched via Pinyin
+  // transliteration.
+  std::string term = "每天abc";
+  CharacterIterator match_end =
+      normalizer_->FindNormalizedMatchEndPosition(term, "meitianabc");
+  EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("每天"));
+
+  // Non-Hanzi non-Latin scripts return 0 without Pinyin matching.
+  term = "キャンパス";
+  match_end = normalizer_->FindNormalizedMatchEndPosition(term, "foo");
+  EXPECT_THAT(match_end.utf8_index(), Eq(0));
+}
+
 }  // namespace
 }  // namespace lib
 }  // namespace icing
