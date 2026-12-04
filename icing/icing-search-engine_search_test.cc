@@ -13134,6 +13134,133 @@ TEST_F(IcingSearchEngineSearchTest, PinyinDeleteByQuery) {
               IsEmpty());
 }
 
+TEST_F(IcingSearchEngineSearchTest, PinyinSnippetRetrievalExactAndPrefix) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Pinyin transliteration requires ICU.";
+  }
+
+  IcingSearchEngineOptions options = GetDefaultIcingOptions();
+  options.set_icu_data_file_absolute_path(
+      GetTestFilePath("icing/icu.dat"));
+  options.set_enable_pinyin_transliteration(true);
+  IcingSearchEngine icing(options, GetTestJniCache());
+  ASSERT_THAT(icing.Initialize().status(), ProtoIsOk());
+  ASSERT_THAT(icing.SetSchema(CreateMessageSchema()).status(), ProtoIsOk());
+
+  // Put a document with mixed English and Hanzi text.
+  ASSERT_THAT(
+      icing.Put(CreateMessageDocument("namespace", "uri1", "Hello 每天 World"))
+          .status(),
+      ProtoIsOk());
+
+  ResultSpecProto result_spec;
+  result_spec.mutable_snippet_spec()->set_max_window_utf32_length(64);
+  result_spec.mutable_snippet_spec()->set_num_matches_per_property(5);
+  result_spec.mutable_snippet_spec()->set_num_to_snippet(5);
+
+  SearchSpecProto search_spec;
+  search_spec.set_term_match_type(TermMatchType::PREFIX);
+
+  // 1. Continuous Pinyin "meitian"
+  search_spec.set_query("meitian");
+  SearchResultProto results =
+      icing.Search(search_spec, GetDefaultScoringSpec(), result_spec);
+  EXPECT_THAT(results.status(), ProtoIsOk());
+  ASSERT_THAT(results.results(), SizeIs(1));
+  {
+    const DocumentProto& doc = results.results(0).document();
+    const SnippetProto& snippet = results.results(0).snippet();
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    EXPECT_THAT(snippet.entries(0).property_name(), Eq("body"));
+    std::string_view content =
+        GetString(&doc, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("每天"));
+
+    // Verify exact byte coordinates in SnippetMatchProto:
+    // "Hello " is 6 bytes, "每天" is 6 bytes.
+    ASSERT_THAT(snippet.entries(0).snippet_matches(), SizeIs(1));
+    const SnippetMatchProto& match = snippet.entries(0).snippet_matches(0);
+    EXPECT_THAT(match.exact_match_byte_position(), Eq(6));
+    EXPECT_THAT(match.exact_match_byte_length(), Eq(6));
+    EXPECT_THAT(match.submatch_byte_length(), Eq(6));
+  }
+
+  // 2. Space-separated Pinyin "mei tian"
+  // Query parser tokenizes query into "mei" and "tian". Under PREFIX match,
+  // "mei" matches "每天" with submatch "每" and exact match "每天".
+  search_spec.set_query("mei tian");
+  results = icing.Search(search_spec, GetDefaultScoringSpec(), result_spec);
+  EXPECT_THAT(results.status(), ProtoIsOk());
+  ASSERT_THAT(results.results(), SizeIs(1));
+  {
+    const DocumentProto& doc = results.results(0).document();
+    const SnippetProto& snippet = results.results(0).snippet();
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)), ElementsAre("每"));
+  }
+
+  // 3. Syllable prefix "mei" with PREFIX match type
+  search_spec.set_query("mei");
+  results = icing.Search(search_spec, GetDefaultScoringSpec(), result_spec);
+  EXPECT_THAT(results.status(), ProtoIsOk());
+  ASSERT_THAT(results.results(), SizeIs(1));
+  {
+    const DocumentProto& doc = results.results(0).document();
+    const SnippetProto& snippet = results.results(0).snippet();
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)), ElementsAre("每"));
+
+    ASSERT_THAT(snippet.entries(0).snippet_matches(), SizeIs(1));
+    const SnippetMatchProto& match = snippet.entries(0).snippet_matches(0);
+    EXPECT_THAT(match.exact_match_byte_position(), Eq(6));
+    EXPECT_THAT(match.exact_match_byte_length(), Eq(6));
+    EXPECT_THAT(match.submatch_byte_length(), Eq(3));  // "每" is 3 bytes
+  }
+
+  // 4. Syllable "mei" with EXACT_ONLY query match type still matches and
+  // snippets "每" because the "body" property in CreateMessageSchema() is
+  // configured with TERM_MATCH_PREFIX (so syllable prefixes are indexed as
+  // exact terms).
+  search_spec.set_term_match_type(TermMatchType::EXACT_ONLY);
+  search_spec.set_query("mei");
+  results = icing.Search(search_spec, GetDefaultScoringSpec(), result_spec);
+  EXPECT_THAT(results.status(), ProtoIsOk());
+  ASSERT_THAT(results.results(), SizeIs(1));
+  {
+    const DocumentProto& doc = results.results(0).document();
+    const SnippetProto& snippet = results.results(0).snippet();
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)), ElementsAre("每"));
+  }
+
+  // 5. Full Pinyin "meitian" with EXACT_ONLY match type DOES snippet
+  search_spec.set_query("meitian");
+  results = icing.Search(search_spec, GetDefaultScoringSpec(), result_spec);
+  EXPECT_THAT(results.status(), ProtoIsOk());
+  ASSERT_THAT(results.results(), SizeIs(1));
+  {
+    const DocumentProto& doc = results.results(0).document();
+    const SnippetProto& snippet = results.results(0).snippet();
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)), ElementsAre("每天"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("每天"));
+  }
+}
+
 }  // namespace
 }  // namespace lib
 }  // namespace icing

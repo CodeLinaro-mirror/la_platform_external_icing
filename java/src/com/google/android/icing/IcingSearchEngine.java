@@ -16,6 +16,7 @@ package com.google.android.icing;
 
 import com.google.android.icing.proto.BatchGetResultProto;
 import com.google.android.icing.proto.BatchPutResultProto;
+import com.google.android.icing.proto.BlobKeyProto;
 import com.google.android.icing.proto.BlobProto;
 import com.google.android.icing.proto.DebugInfoResultProto;
 import com.google.android.icing.proto.DebugInfoVerbosity;
@@ -23,8 +24,10 @@ import com.google.android.icing.proto.DeleteByNamespaceResultProto;
 import com.google.android.icing.proto.DeleteByQueryResultProto;
 import com.google.android.icing.proto.DeleteBySchemaTypeResultProto;
 import com.google.android.icing.proto.DeleteResultProto;
+import com.google.android.icing.proto.DocumentChangeResponseProto;
 import com.google.android.icing.proto.DocumentProto;
 import com.google.android.icing.proto.GetAllNamespacesResultProto;
+import com.google.android.icing.proto.GetDocumentChangesRequestProto;
 import com.google.android.icing.proto.GetNextPageRequestProto;
 import com.google.android.icing.proto.GetOptimizeInfoResultProto;
 import com.google.android.icing.proto.GetResultProto;
@@ -179,6 +182,13 @@ public class IcingSearchEngine implements IcingSearchEngineInterface {
   }
 
   @Override
+  public @NonNull DocumentChangeResponseProto getDocumentChanges(
+      @NonNull GetDocumentChangesRequestProto getDocumentChangesRequest) {
+    return IcingSearchEngineUtils.byteArrayToDocumentChangeResponseProto(
+        icingSearchEngineImpl.getDocumentChanges(getDocumentChangesRequest.toByteArray()));
+  }
+
+  @Override
   public @NonNull SearchResultProto search(
       @NonNull SearchSpecProto searchSpec,
       @NonNull ScoringSpecProto scoringSpec,
@@ -246,6 +256,21 @@ public class IcingSearchEngine implements IcingSearchEngineInterface {
   public @NonNull BlobProto commitBlob(PropertyProto.@NonNull BlobHandleProto blobHandle) {
     return IcingSearchEngineUtils.byteArrayToBlobProto(
         icingSearchEngineImpl.commitBlob(blobHandle.toByteArray()));
+  }
+
+  @Override
+  public @NonNull BlobProto commitEncryptedBlob(
+      PropertyProto.@NonNull BlobHandleProto blobHandle,
+      @NonNull BlobKeyProto blobKey) {
+    return IcingSearchEngineUtils.byteArrayToBlobProto(
+        icingSearchEngineImpl.commitEncryptedBlob(
+            blobHandle.toByteArray(), blobKey.toByteArray()));
+  }
+
+  @Override
+  public @NonNull BlobProto getBlobKey(PropertyProto.@NonNull BlobHandleProto blobHandle) {
+    return IcingSearchEngineUtils.byteArrayToBlobProto(
+        icingSearchEngineImpl.getBlobKey(blobHandle.toByteArray()));
   }
 
   @Override

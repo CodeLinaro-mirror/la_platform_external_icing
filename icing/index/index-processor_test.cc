@@ -1882,10 +1882,11 @@ TEST_F(IndexProcessorTest, PinyinExactOnlyVsPrefixMatch) {
                 ElementsAre(EqualsDocHitInfo(kDocumentId0, both_sections)));
   }
 
-  // 3. Individual Pinyin syllables and cumulative syllable prefixes match ONLY
-  // the PREFIX section, and do NOT match the EXACT_ONLY section.
-  for (const std::string& term :
-       {"mei", "tian", "yi", "xin", "yi xin", "yi xin yi"}) {
+  // 3. Individual Pinyin syllables and cumulative syllable prefixes (both
+  // space-separated and continuous) match ONLY the PREFIX section, and do NOT
+  // match the EXACT_ONLY section.
+  for (const std::string& term : {"mei", "tian", "yi", "xin", "yi xin",
+                                  "yi xin yi", "yixin", "yixinyi"}) {
     ICING_ASSERT_OK_AND_ASSIGN(
         std::unique_ptr<DocHitInfoIterator> itr,
         index_->GetIterator(term, /*term_start_index=*/0,
