@@ -116,6 +116,56 @@ TEST_F(DeletionLogCreatorTest, CreateExistingFile) {
   EXPECT_THAT(read_event, EqualsProto(deletion_event));
 }
 
+TEST_F(DeletionLogCreatorTest, CreateTruncatedFileIsNew) {
+  DeletionEvent deletion_event;
+  deletion_event.set_name_space("namespace");
+  deletion_event.set_uri("uri");
+  deletion_event.set_schema("schema");
+  deletion_event.set_deletion_timestamp_ms(2000);
+  deletion_event.set_last_update_timestamp_ms(1000);
+
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionLogCreator::CreateResult create_result,
+                               Create());
+    ASSERT_THAT(create_result.new_file, IsTrue());
+    std::unique_ptr<PortableFileBackedProtoLog<DeletionEvent>> deletion_log =
+        std::move(create_result.log_create_result.proto_log);
+    ICING_ASSERT_OK(deletion_log->WriteProto(deletion_event).status());
+    ICING_ASSERT_OK(deletion_log->PersistToDisk());
+  }
+
+  // Truncate the DeletionLog completely, losing all of its DeletionEvents.
+  std::string deletion_log_path = absl_ports::StrCat(
+      base_dir_, "/", DeletionLogCreator::GetDeletionLogFilename());
+  ASSERT_TRUE(filesystem_.Truncate(deletion_log_path.c_str(), /*new_size=*/0));
+
+  // PortableFileBackedProtoLog doesn't report the lost DeletionEvents, so the
+  // empty file has to be reported as new.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionLogCreator::CreateResult create_result,
+                             Create());
+  EXPECT_THAT(create_result.new_file, IsTrue());
+  EXPECT_THAT(create_result.log_create_result.proto_log, NotNull());
+  EXPECT_THAT(create_result.log_create_result.has_data_loss(), IsFalse());
+}
+
+TEST_F(DeletionLogCreatorTest, CreateEmptyFileIsNew) {
+  // Simulate a crash between creating the DeletionLog file and writing its
+  // header.
+  std::string deletion_log_path = absl_ports::StrCat(
+      base_dir_, "/", DeletionLogCreator::GetDeletionLogFilename());
+  {
+    ScopedFd fd(filesystem_.OpenForWrite(deletion_log_path.c_str()));
+    ASSERT_TRUE(fd.is_valid());
+  }
+  ASSERT_THAT(filesystem_.GetFileSize(deletion_log_path.c_str()), Eq(0));
+
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionLogCreator::CreateResult create_result,
+                             Create());
+  EXPECT_THAT(create_result.new_file, IsTrue());
+  EXPECT_THAT(create_result.log_create_result.proto_log, NotNull());
+  EXPECT_THAT(create_result.log_create_result.has_data_loss(), IsFalse());
+}
+
 TEST_F(DeletionLogCreatorTest, GetDeletionLogFilename) {
   EXPECT_THAT(DeletionLogCreator::GetDeletionLogFilename(), Eq("deletion_log"));
 }

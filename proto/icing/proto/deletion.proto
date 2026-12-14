@@ -42,3 +42,31 @@ message DeletionEvent {
   // client has never seen.
   optional int64 last_update_timestamp_ms = 5;
 }
+
+// Metadata about a DeletionStore, stored in a file next to its DeletionLog.
+// Only rewritten when its contents change (e.g. on Optimize), never on Put.
+// Next tag: 3
+message DeletionStoreInfo {
+  // Deletions with a deletion timestamp at or before this time, in
+  // milliseconds since epoch, may be missing from the DeletionStore. Deletions
+  // after it are all in the DeletionStore.
+  //
+  // Missing deletions aren't necessarily the oldest ones. They can be:
+  //   - The oldest deletions, purged by Optimize.
+  //   - The newest deletions, if the DeletionLog's unsynced tail is rewound
+  //     after a crash (DataLoss::PARTIAL).
+  //   - All deletions, if the DeletionLog is thrown out (DataLoss::COMPLETE)
+  //     or a failed Optimize can't restore the old files.
+  // Deletions are never lost from the middle: the DeletionLog is append-only,
+  // and Optimize keeps every deletion after its purge timestamp. So the cutoff
+  // must be at or after the newest deletion that may be missing, not just the
+  // purge timestamp.
+  //
+  // If cutoff_needs_reset is set, this is only a lower bound for the cutoff.
+  optional int64 cutoff_timestamp_ms = 1;
+
+  // Whether the cutoff is unknown and needs to be reset, e.g. because
+  // DeletionEvents were lost. Persisted so that the reset is still required
+  // after a restart, even though the DeletionLog was already repaired.
+  optional bool cutoff_needs_reset = 2;
+}

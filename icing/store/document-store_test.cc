@@ -94,6 +94,7 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::IsFalse;
 using ::testing::IsTrue;
+using ::testing::Lt;
 using ::testing::Ne;
 using ::testing::Not;
 using ::testing::Optional;
@@ -3347,6 +3348,24 @@ TEST_P(DocumentStoreTest, LastIssuedTimestampIsRestoredFromDocumentLogHeader) {
   EXPECT_THAT(doc_store->IssueTimestampMs(), Eq(5001));
 }
 
+TEST_P(DocumentStoreTest, IssueTimestampMsRecordsTimestampInDocumentLogHeader) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStore(&filesystem_, document_store_dir_, &fake_clock_,
+                            schema_store_.get()));
+    // Not only timestamps issued for puts are recorded, e.g. also those
+    // issued for deletions.
+    fake_clock_.SetSystemTimeMilliseconds(9000);
+    EXPECT_THAT(create_result.document_store->IssueTimestampMs(), Eq(9000));
+    ICING_ASSERT_OK(
+        create_result.document_store->PersistToDisk(PersistType::FULL));
+  }
+
+  EXPECT_THAT(GetDocumentLogLastIssuedTimestamp(document_store_dir_),
+              IsOkAndHolds(9000));
+}
+
 TEST_P(DocumentStoreTest,
        LastIssuedTimestampIsRestoredFromScoreCacheWhenAheadOfHeader) {
   DocumentProto document = DocumentBuilder()
@@ -4831,6 +4850,45 @@ TEST_P(DocumentStoreTest,
   EXPECT_THAT(optimize_result.document_id_old_to_new,
               ElementsAre(kInvalidDocumentId, 0));
   EXPECT_THAT(optimize_result.expired_document_deletion_events, IsEmpty());
+}
+
+TEST_P(DocumentStoreTest, LastIssuedTimestampIsRestoredFromDeletionStore) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DocumentStore::CreateResult create_result,
+        CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+    ICING_ASSERT_OK(create_result.document_store->Put(CreateDocumentWrapper(
+        DocumentBuilder()
+            .SetKey("namespace", "1")
+            .SetSchema("email")
+            .SetCreationTimestampMs(1)
+            .SetLastUpdateTimestampMs(1000)
+            .Build(),
+        /*num_string_tokens=*/1)));
+    fake_clock_.SetSystemTimeMilliseconds(9000);
+    ICING_ASSERT_OK(create_result.document_store->Delete(
+        "namespace", "1", fake_clock_.GetSystemTimeMilliseconds()));
+  }
+
+  // The deletion timestamp (9000) is recorded in the document log header too.
+  // Roll the header back below it, e.g. as if it was written by an older
+  // version, so that the deletion timestamp can only be restored from the
+  // DeletionStore.
+  ICING_ASSERT_OK(SetDocumentLogLastIssuedTimestamp(
+      document_store_dir_, /*last_issued_timestamp_ms=*/1000));
+  ASSERT_THAT(GetDocumentLogLastIssuedTimestamp(document_store_dir_),
+              IsOkAndHolds(Lt(9000)));
+
+  // The clock moved backwards, but the deletion timestamp is still restored.
+  fake_clock_.SetSystemTimeMilliseconds(2000);
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  EXPECT_THAT(create_result.document_store->last_issued_timestamp_ms(),
+              Eq(9000));
+  EXPECT_THAT(create_result.document_store->IssueTimestampMs(), Eq(9001));
 }
 
 TEST_P(DocumentStoreTest, NonexistentDocumentFilterDataNotFound) {

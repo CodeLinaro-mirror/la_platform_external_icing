@@ -30,6 +30,7 @@
 #include "icing/absl_ports/annotate.h"
 #include "icing/absl_ports/canonical_errors.h"
 #include "icing/absl_ports/str_cat.h"
+#include "icing/file/file-backed-proto.h"
 #include "icing/file/file-backed-vector.h"
 #include "icing/file/filesystem.h"
 #include "icing/file/memory-mapped-file.h"
@@ -49,10 +50,16 @@ namespace {
 
 constexpr char kDeletionIndexFilename[] = "deletion_index";
 
+constexpr char kDeletionStoreInfoFilename[] = "deletion_store_info";
+
 constexpr int64_t kMillisPerMinute = 60 * 1000;
 
 std::string MakeDeletionIndexFilename(const std::string& base_dir) {
   return absl_ports::StrCat(base_dir, "/", kDeletionIndexFilename);
+}
+
+std::string MakeDeletionStoreInfoFilename(const std::string& base_dir) {
+  return absl_ports::StrCat(base_dir, "/", kDeletionStoreInfoFilename);
 }
 
 std::string MakeOptimizeTempDirectoryName(const std::string& base_dir) {
@@ -74,6 +81,10 @@ DeletionIndexEntry CreateDeletionIndexEntry(const DeletionEvent& deletion_event,
 
 std::string DeletionStore::GetDeletionIndexFilename() {
   return kDeletionIndexFilename;
+}
+
+std::string DeletionStore::GetDeletionStoreInfoFilename() {
+  return kDeletionStoreInfoFilename;
 }
 
 libtextclassifier3::StatusOr<DeletionStore::CreateResult> DeletionStore::Create(
@@ -130,6 +141,55 @@ DeletionStore::Initialize() {
       std::move(create_result_or).ValueOrDie();
   deletion_log_ = std::move(create_result.log_create_result.proto_log);
   DataLoss data_loss = create_result.log_create_result.data_loss;
+
+  // Load the last persisted cutoff. It is still a lower bound for the cutoff
+  // if the cutoff needs to be reset below.
+  info_ = DeletionStoreInfo();
+  cutoff_needs_reset_ = false;
+  libtextclassifier3::StatusOr<DeletionStoreInfo> info_or = ReadInfo(base_dir_);
+  libtextclassifier3::Status info_status = info_or.status();
+  bool info_read = info_status.ok();
+  if (info_read) {
+    info_ = std::move(info_or).ValueOrDie();
+  }
+  // Whether the DeletionStoreInfo on disk already records that the cutoff
+  // needs to be reset, from a previous initialization whose reset never
+  // happened.
+  bool reset_already_persisted = info_read && info_.cutoff_needs_reset();
+  if (create_result.new_file || data_loss != DataLoss::NONE) {
+    // DeletionEvents may have been lost without their deletion timestamps
+    // being known, so the cutoff has to be reset by the caller.
+    cutoff_needs_reset_ = true;
+  } else if (!info_read) {
+    ICING_LOG(WARNING) << info_status.error_message()
+                       << "\nFailed to read DeletionStoreInfo.";
+    cutoff_needs_reset_ = true;
+  } else {
+    cutoff_needs_reset_ = reset_already_persisted;
+  }
+
+  // The DeletionLog was already repaired on disk, so the next initialization
+  // won't see the data loss again. Persist that the cutoff needs a reset, so
+  // that a stale DeletionStoreInfo isn't trusted if the reset doesn't happen
+  // before then.
+  if (cutoff_needs_reset_ && !reset_already_persisted) {
+    info_.set_cutoff_needs_reset(true);
+    libtextclassifier3::Status status = WriteInfo(base_dir_, info_);
+    if (!status.ok()) {
+      if (!absl_ports::IsNotFound(info_status)) {
+        // A stale DeletionStoreInfo may still be on disk. Even if it couldn't
+        // be read, that may have been a transient error, so it could be
+        // trusted by the next initialization.
+        return absl_ports::Annotate(
+            status, "Failed to persist that the cutoff needs to be reset.");
+      }
+      // There was no DeletionStoreInfo on disk to begin with, so the next
+      // initialization requires a reset anyway.
+      ICING_LOG(WARNING)
+          << status.error_message()
+          << "\nFailed to persist that the cutoff needs to be reset.";
+    }
+  }
 
   bool derived_files_regenerated = false;
   if (create_result.new_file || data_loss == DataLoss::COMPLETE) {
@@ -304,6 +364,60 @@ libtextclassifier3::Status DeletionStore::CheckInitialized() const {
   return libtextclassifier3::Status::OK;
 }
 
+int64_t DeletionStore::cutoff_timestamp_ms() const {
+  if (!initialized_ || cutoff_needs_reset_) {
+    // If DeletionStore is not initialized or the cutoff needs to be reset, the
+    // cutoff is unknown, so return the largest int64_t, i.e. any deletion may
+    // be missing.
+    return std::numeric_limits<int64_t>::max();
+  }
+  return info_.cutoff_timestamp_ms();
+}
+
+libtextclassifier3::Status DeletionStore::ResetCutoff(int64_t timestamp_ms) {
+  ICING_RETURN_IF_ERROR(CheckInitialized());
+  if (!cutoff_needs_reset_) {
+    return libtextclassifier3::Status::OK;
+  }
+  info_.set_cutoff_timestamp_ms(
+      std::max(info_.cutoff_timestamp_ms(), timestamp_ms));
+  info_.clear_cutoff_needs_reset();
+  cutoff_needs_reset_ = false;
+  return WriteInfo(base_dir_, info_);
+}
+
+libtextclassifier3::StatusOr<DeletionStoreInfo> DeletionStore::ReadInfo(
+    const std::string& dir) const {
+  FileBackedProto<DeletionStoreInfo> info_file(
+      *filesystem_, MakeDeletionStoreInfoFilename(dir));
+  ICING_ASSIGN_OR_RETURN(const DeletionStoreInfo* info, info_file.Read());
+  return *info;
+}
+
+libtextclassifier3::Status DeletionStore::WriteInfo(
+    const std::string& dir, const DeletionStoreInfo& info) const {
+  std::string info_path = MakeDeletionStoreInfoFilename(dir);
+  // Write to a temporary file and rename it over the existing file, so that
+  // the previous DeletionStoreInfo (and its cutoff_timestamp_ms lower bound)
+  // stays intact if the write fails or crashes partway through.
+  std::string temp_info_path = absl_ports::StrCat(info_path, ".tmp");
+  if (!filesystem_->DeleteFile(temp_info_path.c_str())) {
+    return absl_ports::InternalError(
+        absl_ports::StrCat("Failed to delete file: ", temp_info_path));
+  }
+  {
+    FileBackedProto<DeletionStoreInfo> temp_info_file(*filesystem_,
+                                                      temp_info_path);
+    ICING_RETURN_IF_ERROR(
+        temp_info_file.Write(std::make_unique<DeletionStoreInfo>(info)));
+  }
+  if (!filesystem_->RenameFile(temp_info_path.c_str(), info_path.c_str())) {
+    return absl_ports::InternalError(absl_ports::StrCat(
+        "Failed to rename file: ", temp_info_path, " to ", info_path));
+  }
+  return libtextclassifier3::Status::OK;
+}
+
 libtextclassifier3::Status DeletionStore::PersistToDisk() {
   ICING_RETURN_IF_ERROR(CheckInitialized());
   ICING_RETURN_IF_ERROR(deletion_log_->PersistToDisk());
@@ -329,12 +443,40 @@ libtextclassifier3::Status DeletionStore::Put(
           ", which is in an earlier minute than the last DeletionEvent."));
     }
   }
+  // Record the largest deletion timestamp in the DeletionLog's header, so that
+  // it is kept even if this DeletionEvent is later purged or lost. The header
+  // is persisted by the WriteProto below.
+  deletion_log_->SetLastIssuedTimestampMs(
+      std::max(deletion_log_->GetLastIssuedTimestampMs(),
+               deletion_event.deletion_timestamp_ms()));
   ICING_ASSIGN_OR_RETURN(int64_t offset,
                          deletion_log_->WriteProto(deletion_event));
   // If this fails, the DeletionIndex will be missing this DeletionEvent's
   // DeletionIndexEntry until it is repaired on the next Initialize.
   return deletion_index_->Append(
       CreateDeletionIndexEntry(deletion_event, offset));
+}
+
+libtextclassifier3::StatusOr<int64_t> DeletionStore::GetMaxDeletionTimestampMs()
+    const {
+  if (!initialized_) {
+    return absl_ports::FailedPreconditionError(
+        "DeletionStore is not initialized.");
+  }
+  int64_t max_deletion_timestamp_ms = deletion_log_->GetLastIssuedTimestampMs();
+  if (deletion_index_->num_elements() == 0) {
+    return max_deletion_timestamp_ms;
+  }
+  // The header may have been reset, so also check the last DeletionEvent, which
+  // has the largest remaining deletion timestamp since DeletionEvents are put
+  // in non-decreasing order. The DeletionIndexEntry only stores minutes, so
+  // read the DeletionEvent for the exact value.
+  const DeletionIndexEntry& last_entry =
+      deletion_index_->array()[deletion_index_->num_elements() - 1];
+  ICING_ASSIGN_OR_RETURN(DeletionEvent deletion_event,
+                         deletion_log_->ReadProto(last_entry.offset()));
+  return std::max(max_deletion_timestamp_ms,
+                  deletion_event.deletion_timestamp_ms());
 }
 
 libtextclassifier3::StatusOr<std::vector<DeletionEvent>> DeletionStore::Get(
@@ -463,9 +605,20 @@ libtextclassifier3::Status DeletionStore::Optimize(int64_t timestamp_ms) {
   }
 
   if (first_kept == entries_begin) {
-    // Nothing to purge.
+    // Nothing to purge, so no deletions go missing and the cutoff stays.
     return libtextclassifier3::Status::OK;
   }
+
+  // The largest deletion timestamp may belong to a DeletionEvent that is about
+  // to be purged, or lost if the swap fails, so carry it over explicitly.
+  ICING_ASSIGN_OR_RETURN(int64_t max_deletion_timestamp_ms,
+                         GetMaxDeletionTimestampMs());
+
+  // Deletions at or before timestamp_ms are purged, so they may be missing
+  // once the optimized files are swapped in.
+  DeletionStoreInfo optimized_info;
+  optimized_info.set_cutoff_timestamp_ms(
+      std::max(info_.cutoff_timestamp_ms(), timestamp_ms));
 
   // Copy the remaining DeletionEvents into a new DeletionStore in a temporary
   // directory.
@@ -492,8 +645,31 @@ libtextclassifier3::Status DeletionStore::Optimize(int64_t timestamp_ms) {
                              deletion_log_->ReadProto(entry->offset()));
       ICING_RETURN_IF_ERROR(temp_store->Put(deletion_event));
     }
+    temp_store->deletion_log_->SetLastIssuedTimestampMs(
+        std::max(temp_store->deletion_log_->GetLastIssuedTimestampMs(),
+                 max_deletion_timestamp_ms));
     ICING_RETURN_IF_ERROR(temp_store->PersistToDisk());
   }
+  // Write the new cutoff into temp_dir, so that it is swapped in together with
+  // the purged DeletionLog. If the cutoff needs to be reset, it is unknown:
+  // lost DeletionEvents may have deletion timestamps after timestamp_ms, so the
+  // purge can't stand in for the reset. It is carried over as needing a reset,
+  // with the new cutoff as a lower bound for the reset.
+  if (cutoff_needs_reset_) {
+    optimized_info.set_cutoff_needs_reset(true);
+  }
+  ICING_RETURN_IF_ERROR(WriteInfo(temp_dir, optimized_info));
+  // Snapshot the cutoff state before the swap, since Initialize() below
+  // overwrites info_ and cutoff_needs_reset_.
+  bool previous_cutoff_needs_reset = cutoff_needs_reset_;
+  // If the cutoff needs to be reset, the current cutoff is a lower bound that
+  // may not be on disk, e.g. if writing the DeletionStoreInfo failed. Save it
+  // so it can be restored if the old files are swapped back in.
+  int64_t previous_cutoff_timestamp_ms = info_.cutoff_timestamp_ms();
+  // If the swap fails and the old files can't be restored, every DeletionEvent
+  // is lost. They were all deleted at or before the last one.
+  int64_t data_loss_cutoff_timestamp_ms =
+      std::max(info_.cutoff_timestamp_ms(), max_deletion_timestamp_ms);
 
   // Close the current files and swap in the new ones. Persist first so that
   // the current files are consistent in case the swap fails.
@@ -502,65 +678,138 @@ libtextclassifier3::Status DeletionStore::Optimize(int64_t timestamp_ms) {
   deletion_log_.reset();
   deletion_index_.reset();
 
-  libtextclassifier3::Status swap_status = libtextclassifier3::Status::OK;
-  // Whether temp_dir may hold the only copy of the old DeletionLog, in which
-  // case it must not be deleted.
-  bool old_files_stranded = false;
+  ICING_ASSIGN_OR_RETURN(SwapOutcome outcome, SwapInOptimizedFiles(temp_dir));
+
+  // Re-initialize from whatever is now in base_dir (see SwapOutcome).
+  ICING_RETURN_IF_ERROR(Initialize().status());
+  if (outcome == SwapOutcome::kStranded) {
+    // The new, empty DeletionLog doesn't have the largest deletion timestamp,
+    // so record it again.
+    deletion_log_->SetLastIssuedTimestampMs(max_deletion_timestamp_ms);
+    libtextclassifier3::Status persist_status = deletion_log_->PersistToDisk();
+    if (!persist_status.ok()) {
+      ICING_LOG(ERROR) << persist_status.error_message()
+                       << "\nFailed to persist the last deletion timestamp.";
+    }
+  }
+
+  // DeletionEvents at or before this may now be missing from the store.
+  int64_t lower_bound_ms;
+  switch (outcome) {
+    case SwapOutcome::kSwapped:
+      // The purged DeletionLog was swapped in, so everything at or before the
+      // purge timestamp may be missing.
+      lower_bound_ms = optimized_info.cutoff_timestamp_ms();
+      break;
+    case SwapOutcome::kStranded:
+      // The old DeletionLog is stuck in temp_dir and base_dir is empty, so
+      // every DeletionEvent is missing, up to the last deletion timestamp.
+      lower_bound_ms = data_loss_cutoff_timestamp_ms;
+      break;
+    case SwapOutcome::kRestored:
+      // The old files were restored, so nothing more is missing than before,
+      // but the previous lower bound (which may not be on disk) still applies.
+      lower_bound_ms = previous_cutoff_timestamp_ms;
+      break;
+  }
+  RestoreCutoffAfterOptimize(outcome, previous_cutoff_needs_reset,
+                             lower_bound_ms);
+
+  switch (outcome) {
+    case SwapOutcome::kSwapped:
+      return libtextclassifier3::Status::OK;
+    case SwapOutcome::kRestored:
+      return absl_ports::InternalError(
+          "Failed to swap DeletionStore directory.");
+    case SwapOutcome::kStranded:
+      return absl_ports::DataLossError(absl_ports::StrCat(
+          "Failed to swap DeletionStore directory, deletion history may be "
+          "incomplete. Old files are in: ",
+          temp_dir));
+  }
+}
+
+libtextclassifier3::StatusOr<DeletionStore::SwapOutcome>
+DeletionStore::SwapInOptimizedFiles(const std::string& temp_dir) {
+  SwapOutcome outcome = SwapOutcome::kSwapped;
   if (!filesystem_->SwapFiles(temp_dir.c_str(), base_dir_.c_str())) {
     ICING_LOG(ERROR) << "Failed to swap DeletionStore directory.";
-    swap_status =
-        absl_ports::InternalError("Failed to swap DeletionStore directory.");
+    outcome = SwapOutcome::kRestored;
     // SwapFiles renames temp_dir -> temp_dir.tmp, base_dir -> temp_dir, then
     // temp_dir.tmp -> base_dir. If the last rename fails, base_dir is gone and
     // temp_dir holds the old files, so try to move them back.
     if (!filesystem_->DirectoryExists(base_dir_.c_str())) {
-      // base_dir doesn't exist, so we must restore from temp_dir.
       if (filesystem_->RenameFile(temp_dir.c_str(), base_dir_.c_str())) {
-        // The temp_dir still exists, so the swap failed but the store was
-        // restored.
         ICING_LOG(WARNING) << "Restored DeletionStore directory after failed "
                               "swap.";
       } else {
         // The old DeletionLog is stranded in temp_dir. Keep temp_dir and fall
-        // back to an empty store so the caller can keep going, but report that
-        // the deletion history may be incomplete.
+        // back to an empty store so the caller can keep going.
         ICING_LOG(ERROR) << "Failed to restore DeletionStore directory from "
                          << temp_dir;
-        old_files_stranded = true;
-        swap_status = absl_ports::DataLossError(absl_ports::StrCat(
-            "Failed to swap DeletionStore directory, deletion history may be "
-            "incomplete. Old files are in: ",
-            temp_dir));
         if (!filesystem_->CreateDirectoryRecursively(base_dir_.c_str())) {
           return absl_ports::InternalError(absl_ports::StrCat(
               "Failed to recreate DeletionStore directory: ", base_dir_));
         }
+        return SwapOutcome::kStranded;
       }
     }
   }
-  if (!old_files_stranded) {
-    // No old files are stranded, so we can delete the temporary directory.
-    if (!filesystem_->DeleteDirectoryRecursively(temp_dir.c_str())) {
-      ICING_LOG(WARNING) << "Failed to delete temporary directory: "
-                         << temp_dir;
-    }
-    // SwapFiles may leave its intermediate directory behind if it fails.
-    std::string swap_temp_dir = absl_ports::StrCat(temp_dir, ".tmp");
-    if (!filesystem_->DeleteDirectoryRecursively(swap_temp_dir.c_str())) {
-      ICING_LOG(WARNING) << "Failed to delete temporary directory: "
-                         << swap_temp_dir;
-    }
+  // No old files are stranded, so we can delete the temporary directory.
+  if (!filesystem_->DeleteDirectoryRecursively(temp_dir.c_str())) {
+    ICING_LOG(WARNING) << "Failed to delete temporary directory: " << temp_dir;
+  }
+  // SwapFiles may leave its intermediate directory behind if it fails.
+  std::string swap_temp_dir = absl_ports::StrCat(temp_dir, ".tmp");
+  if (!filesystem_->DeleteDirectoryRecursively(swap_temp_dir.c_str())) {
+    ICING_LOG(WARNING) << "Failed to delete temporary directory: "
+                       << swap_temp_dir;
+  }
+  return outcome;
+}
+
+void DeletionStore::RestoreCutoffAfterOptimize(SwapOutcome outcome,
+                                               bool previous_cutoff_needs_reset,
+                                               int64_t lower_bound_ms) {
+  // The cutoff needs to be reset if it already did before the swap, or if
+  // Initialize() just required it, e.g. because the swapped-in
+  // DeletionStoreInfo couldn't be read, in which case it loaded a cutoff of 0.
+  // Lost DeletionEvents may have deletion timestamps after the purge
+  // timestamp, so the purge can't stand in for the reset.
+  //
+  // If the old files are stranded, Initialize() always requires a reset
+  // because the DeletionLog is new. But the lost DeletionEvents are known, so
+  // only a reset that was already pending is kept.
+  bool stranded = outcome == SwapOutcome::kStranded;
+  bool needs_reset =
+      previous_cutoff_needs_reset || (cutoff_needs_reset_ && !stranded);
+  if (!needs_reset && !stranded) {
+    // Initialize() read the expected, trusted DeletionStoreInfo.
+    return;
   }
 
-  // Re-initialize from whatever is now in base_dir.
-  // Either
-  // - the new (optimized) DeletionStore files, if the swap succeeded, or
-  // - the old (unoptimized) DeletionStore files, if the swap failed but we
-  //   restored the DeletionStore directory, or
-  // - an empty DeletionStore, if the swap failed and we couldn't restore the
-  //   DeletionStore directory.
-  ICING_RETURN_IF_ERROR(Initialize().status());
-  return swap_status;
+  // Either way, ResetCutoff() must not set the cutoff below lower_bound_ms.
+  cutoff_needs_reset_ = needs_reset;
+  if (info_.cutoff_needs_reset() == needs_reset &&
+      info_.cutoff_timestamp_ms() == lower_bound_ms) {
+    // Initialize() already read exactly this DeletionStoreInfo, e.g. the one
+    // written into temp_dir, so it doesn't need to be written again.
+    return;
+  }
+  info_.set_cutoff_timestamp_ms(lower_bound_ms);
+  if (needs_reset) {
+    info_.set_cutoff_needs_reset(true);
+  } else {
+    info_.clear_cutoff_needs_reset();
+  }
+  // Persist the lower bound in case the DeletionStore is re-initialized before
+  // the reset. If this fails, the DeletionStoreInfo on disk still requires a
+  // reset, or is missing, which requires one too.
+  libtextclassifier3::Status write_status = WriteInfo(base_dir_, info_);
+  if (!write_status.ok()) {
+    ICING_LOG(ERROR) << write_status.error_message()
+                     << "\nFailed to write DeletionStoreInfo after Optimize.";
+  }
 }
 
 }  // namespace lib

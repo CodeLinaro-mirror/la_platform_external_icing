@@ -51,7 +51,12 @@ DeletionLogCreator::Create(const Filesystem* filesystem,
                            int32_t compression_mem_level,
                            bool enable_compression_mem_level) {
   std::string deletion_log_filename = MakeDeletionLogFilename(base_dir);
-  bool new_file = !filesystem->FileExists(deletion_log_filename.c_str());
+  // An existing but empty file, e.g. after a truncation or a crash between
+  // creating the file and writing its header, is also treated as new, since
+  // PortableFileBackedProtoLog initializes it as an empty log without
+  // reporting any data loss even though all DeletionEvents may be gone.
+  bool new_file = !filesystem->FileExists(deletion_log_filename.c_str()) ||
+                  filesystem->GetFileSize(deletion_log_filename.c_str()) == 0;
 
   ICING_ASSIGN_OR_RETURN(
       PortableFileBackedProtoLog<DeletionEvent>::CreateResult log_create_result,

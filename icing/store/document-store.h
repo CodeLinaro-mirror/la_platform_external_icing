@@ -143,8 +143,9 @@ class DocumentStore {
   //
   // If deletion_store is non-null and offline observers are enabled, a
   // DeletionEvent is put into deletion_store whenever a document is deleted
-  // (see Delete() and ForceDelete()). Deleting the old version of a document
-  // when it is replaced by Put() is not a deletion.
+  // (see Delete() and ForceDelete()), and the last issued timestamp is restored
+  // to at least the largest deletion timestamp in deletion_store. Deleting the
+  // old version of a document when it is replaced by Put() is not a deletion.
   //
   // Does not take any ownership, and all pointers except initialize_stats and
   // deletion_store must refer to valid objects that outlive the one
@@ -196,7 +197,9 @@ class DocumentStore {
   // the system clock while the clock advances, and advances by 1 per call if
   // the clock stalls or moves backwards.
   //
-  // The returned value is recorded as the new last issued timestamp.
+  // The returned value is recorded as the new last issued timestamp, both in
+  // memory and in the document log header, which is persisted with the next
+  // write to the document log or PersistToDisk().
   int64_t IssueTimestampMs();
 
   // Returns the largest timestamp issued so far by IssueTimestampMs(), or 0 if
@@ -932,11 +935,14 @@ class DocumentStore {
   // No document entries in the document log are modified.
   libtextclassifier3::Status FillMissingEffectiveLastUpdateTimestamps();
 
-  // Sets last_issued_timestamp_ms_ to the largest of the value stored in the
-  // document log header and the largest effective_last_update_timestamp_ms in
-  // the score cache. The header value can be behind or reset (e.g. after a
-  // header checksum mismatch or by an older version of the code), and the
-  // score cache covers every document that is still in the log.
+  // Sets last_issued_timestamp_ms_ to the largest of:
+  //   - The value stored in the document log header. It can be behind or
+  //     reset, e.g. after a header checksum mismatch or by an older version of
+  //     the code.
+  //   - The largest effective_last_update_timestamp_ms in the score cache,
+  //     which covers every document that is still in the log.
+  //   - The largest deletion timestamp ever put into deletion_store_ (if
+  //     non-null), which covers timestamps issued for deletions.
   void RestoreLastIssuedTimestamp();
 
   // Returns whether DeletionEvents should be put into deletion_store_.

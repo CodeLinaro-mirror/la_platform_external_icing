@@ -15,6 +15,7 @@
 #include "icing/store/deletion-store.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -47,6 +48,7 @@ namespace lib {
 namespace {
 
 using ::icing::lib::portable_equals_proto::EqualsProto;
+using ::testing::_;
 using ::testing::AnyNumber;
 using ::testing::ElementsAre;
 using ::testing::Eq;
@@ -57,6 +59,7 @@ using ::testing::IsTrue;
 using ::testing::NotNull;
 using ::testing::Optional;
 using ::testing::Return;
+using ::testing::StartsWith;
 using ::testing::StrEq;
 
 // DeletionIndexEntries store timestamps in minutes, so tests use timestamps
@@ -126,6 +129,32 @@ class DeletionStoreTest : public ::testing::Test {
                                  protobuf_ports::kDefaultMemLevel);
   }
 
+  std::string DeletionStoreInfoPath() const {
+    return absl_ports::StrCat(base_dir_, "/",
+                              DeletionStore::GetDeletionStoreInfoFilename());
+  }
+
+  // Corrupts the DeletionLog's contents and sets its dirty flag, so that the
+  // recomputed log checksum doesn't match and the DeletionLog throws out all of
+  // its data on the next initialization.
+  void CorruptDeletionLog() {
+    using Header = PortableFileBackedProtoLog<DeletionEvent>::Header;
+    std::string deletion_log_path = absl_ports::StrCat(
+        base_dir_, "/", DeletionLogCreator::GetDeletionLogFilename());
+    std::string garbage = "garbage";
+    ASSERT_TRUE(filesystem_.PWrite(
+        deletion_log_path.c_str(),
+        PortableFileBackedProtoLog<DeletionEvent>::kHeaderReservedBytes,
+        garbage.data(), garbage.size()));
+    Header header;
+    ASSERT_TRUE(filesystem_.PRead(deletion_log_path.c_str(), &header,
+                                  sizeof(Header), /*offset=*/0));
+    header.SetDirtyFlag(true);
+    header.UpdateHeaderChecksums();
+    ASSERT_TRUE(filesystem_.PWrite(deletion_log_path.c_str(), /*offset=*/0,
+                                   &header, sizeof(Header)));
+  }
+
   std::string DeletionIndexPath() const {
     return absl_ports::StrCat(base_dir_, "/",
                               DeletionStore::GetDeletionIndexFilename());
@@ -150,6 +179,21 @@ class DeletionStoreTest : public ::testing::Test {
     }
     ICING_RETURN_IF_ERROR(deletion_log->PersistToDisk());
     return offsets;
+  }
+
+  // Sets the DeletionLog header's last issued timestamp directly, bypassing
+  // the DeletionStore.
+  libtextclassifier3::Status SetDeletionLogLastIssuedTimestampMs(
+      int64_t timestamp_ms) {
+    ICING_ASSIGN_OR_RETURN(
+        DeletionLogCreator::CreateResult create_result,
+        DeletionLogCreator::Create(&filesystem_, base_dir_, kCompressionLevel,
+                                   kCompressionThresholdBytes,
+                                   protobuf_ports::kDefaultMemLevel));
+    std::unique_ptr<PortableFileBackedProtoLog<DeletionEvent>> deletion_log =
+        std::move(create_result.log_create_result.proto_log);
+    deletion_log->SetLastIssuedTimestampMs(timestamp_ms);
+    return deletion_log->PersistToDisk();
   }
 
   // Overwrites the DeletionIndex file with the given DeletionIndexEntries.
@@ -1215,8 +1259,50 @@ TEST_F(DeletionStoreTest, CallsAfterFailedOptimizeReturnFailedPrecondition) {
       StatusIs(libtextclassifier3::StatusCode::FAILED_PRECONDITION));
   EXPECT_THAT(deletion_store->PersistToDisk(),
               StatusIs(libtextclassifier3::StatusCode::FAILED_PRECONDITION));
+  EXPECT_THAT(deletion_store->GetMaxDeletionTimestampMs(),
+              StatusIs(libtextclassifier3::StatusCode::FAILED_PRECONDITION));
   EXPECT_THAT(deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute),
               StatusIs(libtextclassifier3::StatusCode::FAILED_PRECONDITION));
+}
+
+TEST_F(DeletionStoreTest, UninitializedStoreReturnsMaxCutoff) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ICING_ASSERT_OK(deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  ASSERT_THAT(deletion_store->cutoff_needs_reset(), IsFalse());
+  ASSERT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(100));
+
+  // Fail the swap after base_dir is moved away, then fail both restoring it and
+  // recreating it so that Optimize returns before re-initializing.
+  EXPECT_CALL(mock_filesystem, SwapFiles).WillOnce(PartialSwapAction());
+  // Other calls use the default action.
+  EXPECT_CALL(mock_filesystem, RenameFile).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem,
+              RenameFile(StrEq(OptimizeTempDir()), StrEq(base_dir_)))
+      .WillOnce(Return(false));
+  EXPECT_CALL(mock_filesystem, CreateDirectoryRecursively).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, CreateDirectoryRecursively(StrEq(base_dir_)))
+      .WillOnce(Return(false));
+  EXPECT_THAT(deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+  ASSERT_THAT(deletion_store->is_initialized(), IsFalse());
+
+  // The cutoff is unknown, so any deletion may be missing.
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(),
+              Eq(std::numeric_limits<int64_t>::max()));
 }
 
 TEST_F(DeletionStoreTest, OptimizeSwapFailureKeepsOldDeletionLog) {
@@ -1270,6 +1356,7 @@ TEST_F(DeletionStoreTest,
                             kCompressionThresholdBytes,
                             protobuf_ports::kDefaultMemLevel));
   DeletionStore* deletion_store = create_result.deletion_store.get();
+  ICING_ASSERT_OK(deletion_store->ResetCutoff(/*timestamp_ms=*/0));
   ICING_ASSERT_OK(deletion_store->Put(event1));
   ICING_ASSERT_OK(deletion_store->Put(event2));
 
@@ -1286,6 +1373,13 @@ TEST_F(DeletionStoreTest,
   EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/1 * kMillisPerMinute,
                                   /*schemas=*/{}),
               IsOkAndHolds(IsEmpty()));
+  // The lost DeletionEvents' largest deletion timestamp is kept.
+  EXPECT_THAT(deletion_store->GetMaxDeletionTimestampMs(),
+              IsOkAndHolds(4 * kMillisPerMinute));
+  // Every DeletionEvent was lost, so the cutoff moves to the last one's
+  // deletion timestamp, without needing a reset.
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsFalse());
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(4 * kMillisPerMinute));
 
   // The old DeletionLog is not deleted.
   ICING_ASSERT_OK_AND_ASSIGN(
@@ -1297,6 +1391,683 @@ TEST_F(DeletionStoreTest,
       old_create_result.deletion_store->Get(
           /*timestamp_ms=*/1 * kMillisPerMinute, /*schemas=*/{}),
       IsOkAndHolds(ElementsAre(EqualsProto(event1), EqualsProto(event2))));
+}
+
+TEST_F(DeletionStoreTest, GetMaxDeletionTimestampMsReturnsZeroWhenEmpty) {
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->GetMaxDeletionTimestampMs(),
+              IsOkAndHolds(0));
+}
+
+TEST_F(DeletionStoreTest, GetMaxDeletionTimestampMsReturnsExactLastValue) {
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  // Both DeletionEvents are in the same minute, so the DeletionIndex can't
+  // tell them apart.
+  ICING_ASSERT_OK(create_result.deletion_store->Put(CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/kMillisPerMinute + 1,
+      /*update_timestamp_ms=*/0)));
+  ICING_ASSERT_OK(create_result.deletion_store->Put(CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/kMillisPerMinute + 2,
+      /*update_timestamp_ms=*/0)));
+
+  EXPECT_THAT(create_result.deletion_store->GetMaxDeletionTimestampMs(),
+              IsOkAndHolds(kMillisPerMinute + 2));
+}
+
+TEST_F(DeletionStoreTest, GetMaxDeletionTimestampMsAfterRecreate) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(create_result.deletion_store->Put(CreateDeletionEvent(
+        "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute + 5,
+        /*update_timestamp_ms=*/0)));
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->GetMaxDeletionTimestampMs(),
+              IsOkAndHolds(2 * kMillisPerMinute + 5));
+}
+
+TEST_F(DeletionStoreTest, GetMaxDeletionTimestampMsAfterOptimizePurgesAll) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(create_result.deletion_store->Put(CreateDeletionEvent(
+        "uri1", "schema", /*deletion_timestamp_ms=*/kMillisPerMinute + 5,
+        /*update_timestamp_ms=*/0)));
+    ICING_ASSERT_OK(create_result.deletion_store->Optimize(
+        /*timestamp_ms=*/2 * kMillisPerMinute));
+    ASSERT_THAT(create_result.deletion_store->Get(/*timestamp_ms=*/0,
+                                                  /*schemas=*/{}),
+                IsOkAndHolds(IsEmpty()));
+
+    // The purged DeletionEvent's timestamp is kept.
+    EXPECT_THAT(create_result.deletion_store->GetMaxDeletionTimestampMs(),
+                IsOkAndHolds(kMillisPerMinute + 5));
+  }
+
+  // And persisted.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->GetMaxDeletionTimestampMs(),
+              IsOkAndHolds(kMillisPerMinute + 5));
+}
+
+TEST_F(DeletionStoreTest,
+       GetMaxDeletionTimestampMsFallsBackToLastDeletionEvent) {
+  // Writing to the DeletionLog directly leaves its header's last deletion
+  // timestamp unset, e.g. as if the header was reset.
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/kMillisPerMinute + 1,
+      /*update_timestamp_ms=*/0);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/kMillisPerMinute + 2,
+      /*update_timestamp_ms=*/0);
+  ICING_ASSERT_OK(WriteToDeletionLog({event1, event2}).status());
+
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->GetMaxDeletionTimestampMs(),
+              IsOkAndHolds(kMillisPerMinute + 2));
+}
+
+TEST_F(DeletionStoreTest, PutKeepsLargerTimestampInDeletionLogHeader) {
+  // Set up a DeletionLog whose header is ahead of its last DeletionEvent, e.g.
+  // after later DeletionEvents were purged or lost.
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/1 * kMillisPerMinute,
+      /*update_timestamp_ms=*/0);
+  ICING_ASSERT_OK(WriteToDeletionLog({event1}).status());
+  ICING_ASSERT_OK(SetDeletionLogLastIssuedTimestampMs(5 * kMillisPerMinute));
+
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    // This DeletionEvent is after the last one, but behind the header, so it
+    // must not lower the header's largest deletion timestamp.
+    ICING_ASSERT_OK(create_result.deletion_store->Put(CreateDeletionEvent(
+        "uri2", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+        /*update_timestamp_ms=*/0)));
+
+    // The last DeletionEvent has the smaller timestamp, so the larger one can
+    // only come from the header.
+    EXPECT_THAT(create_result.deletion_store->GetMaxDeletionTimestampMs(),
+                IsOkAndHolds(5 * kMillisPerMinute));
+  }
+
+  // And it is persisted.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->GetMaxDeletionTimestampMs(),
+              IsOkAndHolds(5 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest, NewStoreRequiresCutoffReset) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    DeletionStore* deletion_store = create_result.deletion_store.get();
+    // The cutoff is unknown until it is reset, so any deletion may be missing.
+    EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+    EXPECT_THAT(deletion_store->cutoff_timestamp_ms(),
+                Eq(std::numeric_limits<int64_t>::max()));
+
+    ICING_ASSERT_OK(deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+    EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsFalse());
+    EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(100));
+
+    // Resetting again when the cutoff doesn't need to be reset is a no-op.
+    ICING_ASSERT_OK(deletion_store->ResetCutoff(/*timestamp_ms=*/200));
+    EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(100));
+  }
+
+  // The cutoff is persisted.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsFalse());
+  EXPECT_THAT(create_result.deletion_store->cutoff_timestamp_ms(), Eq(100));
+}
+
+TEST_F(DeletionStoreTest, MissingInfoRequiresCutoffReset) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(
+        create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/0));
+    ICING_ASSERT_OK(create_result.deletion_store->Put(event1));
+  }
+  ASSERT_TRUE(filesystem_.DeleteFile(DeletionStoreInfoPath().c_str()));
+
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/5 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(5 * kMillisPerMinute));
+  // The DeletionEvents themselves are unaffected.
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(event1))));
+}
+
+TEST_F(DeletionStoreTest, CorruptedInfoRequiresCutoffReset) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(
+        create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+  }
+  std::string garbage = "garbage";
+  ASSERT_TRUE(filesystem_.PWrite(DeletionStoreInfoPath().c_str(),
+                                 /*offset=*/0, garbage.data(),
+                                 garbage.size()));
+
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  // The corrupted cutoff can't be used as a lower bound.
+  ICING_ASSERT_OK(deletion_store->ResetCutoff(/*timestamp_ms=*/50));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(50));
+}
+
+TEST_F(DeletionStoreTest, LogDataLossRequiresCutoffResetAndKeepsLargerCutoff) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/20 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(create_result.deletion_store->ResetCutoff(
+        /*timestamp_ms=*/30 * kMillisPerMinute));
+    ICING_ASSERT_OK(create_result.deletion_store->Put(event1));
+  }
+  CorruptDeletionLog();
+
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  ASSERT_THAT(create_result.data_loss, Eq(DataLoss::COMPLETE));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  // The persisted cutoff is still a lower bound, so the larger one is kept.
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/25 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(30 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest, LogDataLossStillRequiresCutoffResetAfterRestart) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/20 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(create_result.deletion_store->ResetCutoff(
+        /*timestamp_ms=*/10 * kMillisPerMinute));
+    ICING_ASSERT_OK(create_result.deletion_store->Put(event1));
+  }
+  CorruptDeletionLog();
+
+  // The DeletionLog is repaired on disk, but the process restarts before the
+  // cutoff is reset.
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ASSERT_THAT(create_result.data_loss, Eq(DataLoss::COMPLETE));
+    ASSERT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+  }
+
+  // The data loss isn't detected again, but the stale cutoff must not be
+  // trusted, since event1 was lost after it.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  ASSERT_THAT(create_result.data_loss, Eq(DataLoss::NONE));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(),
+              Eq(std::numeric_limits<int64_t>::max()));
+  // The persisted cutoff is still a lower bound.
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/5 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(10 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest, NewLogWithStaleInfoStillRequiresResetAfterRestart) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(
+        create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+  }
+  // Only the DeletionLog goes missing, so a stale DeletionStoreInfo is left.
+  ASSERT_TRUE(filesystem_.DeleteFile(
+      absl_ports::StrCat(base_dir_, "/",
+                         DeletionLogCreator::GetDeletionLogFilename())
+          .c_str()));
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ASSERT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+}
+
+TEST_F(DeletionStoreTest, EmptyLogWithStaleInfoRequiresReset) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(
+        create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+  }
+  // The DeletionLog is truncated to 0 bytes, so a stale DeletionStoreInfo is
+  // left.
+  ASSERT_TRUE(filesystem_.Truncate(
+      absl_ports::StrCat(base_dir_, "/",
+                         DeletionLogCreator::GetDeletionLogFilename())
+          .c_str(),
+      /*new_size=*/0));
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ASSERT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+  }
+
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+}
+
+TEST_F(DeletionStoreTest, CreateFailsIfStaleInfoCannotBeMarkedForReset) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(
+        create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+  }
+  CorruptDeletionLog();
+
+  // If the stale DeletionStoreInfo can't be replaced, it would be trusted on
+  // the next initialization, so Create fails instead.
+  MockFilesystem mock_filesystem;
+  EXPECT_CALL(mock_filesystem, RenameFile).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, RenameFile(_, StrEq(DeletionStoreInfoPath())))
+      .WillOnce(Return(false));
+  EXPECT_THAT(
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel),
+      StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+}
+
+TEST_F(DeletionStoreTest,
+       CreateFailsIfUnreadableInfoCannotBeMarkedForReset) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(
+        create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+  }
+
+  // Reading the DeletionStoreInfo fails transiently, so it may still be valid
+  // on disk. If it can't be replaced, it would be trusted on the next
+  // initialization, so Create fails instead.
+  MockFilesystem mock_filesystem;
+  EXPECT_CALL(mock_filesystem, OpenForRead).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, OpenForRead(StrEq(DeletionStoreInfoPath())))
+      .WillOnce(Return(-1));
+  EXPECT_CALL(mock_filesystem, RenameFile).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, RenameFile(_, StrEq(DeletionStoreInfoPath())))
+      .WillOnce(Return(false));
+  EXPECT_THAT(
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel),
+      StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+
+  // The DeletionStoreInfo is still intact.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  EXPECT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsFalse());
+  EXPECT_THAT(create_result.deletion_store->cutoff_timestamp_ms(), Eq(100));
+}
+
+TEST_F(DeletionStoreTest, FailedResetCutoffKeepsPersistedCutoff) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(
+        create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+  }
+  CorruptDeletionLog();
+
+  // Persisting the new DeletionStoreInfo fails after it was written to the
+  // temporary file, so the previous DeletionStoreInfo must stay intact.
+  {
+    MockFilesystem mock_filesystem;
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DeletionStore::CreateResult create_result,
+        DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                              kCompressionThresholdBytes,
+                              protobuf_ports::kDefaultMemLevel));
+    ASSERT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+    EXPECT_CALL(mock_filesystem,
+                RenameFile(_, StrEq(DeletionStoreInfoPath())))
+        .WillOnce(Return(false));
+    EXPECT_THAT(create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/50),
+                StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+  }
+
+  // The persisted cutoff is still a lower bound, so a later reset can't move
+  // the cutoff backwards.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  ASSERT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+  ICING_ASSERT_OK(
+      create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/50));
+  EXPECT_THAT(create_result.deletion_store->cutoff_timestamp_ms(), Eq(100));
+}
+
+TEST_F(DeletionStoreTest, FailedWriteDuringResetCutoffKeepsPersistedCutoff) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(
+        create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/100));
+  }
+  CorruptDeletionLog();
+
+  // Writing the new DeletionStoreInfo fails, so the previous
+  // DeletionStoreInfo must stay intact.
+  {
+    MockFilesystem mock_filesystem;
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DeletionStore::CreateResult create_result,
+        DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                              kCompressionThresholdBytes,
+                              protobuf_ports::kDefaultMemLevel));
+    ASSERT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+    EXPECT_CALL(mock_filesystem,
+                OpenForWrite(StartsWith(DeletionStoreInfoPath())))
+        .WillOnce(Return(-1));
+    EXPECT_THAT(create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/50),
+                StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+  }
+
+  // The persisted cutoff is still a lower bound, so a later reset can't move
+  // the cutoff backwards.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  ASSERT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+  ICING_ASSERT_OK(
+      create_result.deletion_store->ResetCutoff(/*timestamp_ms=*/50));
+  EXPECT_THAT(create_result.deletion_store->cutoff_timestamp_ms(), Eq(100));
+}
+
+TEST_F(DeletionStoreTest, OptimizeMovesCutoffForward) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    DeletionStore* deletion_store = create_result.deletion_store.get();
+    ICING_ASSERT_OK(deletion_store->ResetCutoff(/*timestamp_ms=*/0));
+    ICING_ASSERT_OK(deletion_store->Put(event1));
+    ICING_ASSERT_OK(deletion_store->Put(event2));
+
+    ICING_ASSERT_OK(
+        deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
+    EXPECT_THAT(deletion_store->cutoff_timestamp_ms(),
+                Eq(3 * kMillisPerMinute));
+  }
+
+  // The new cutoff was swapped in with the purged DeletionLog.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsFalse());
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(3 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(event2))));
+}
+
+TEST_F(DeletionStoreTest, OptimizeWithNothingToPurgeKeepsCutoff) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/1 * kMillisPerMinute));
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+
+  // No deletions go missing, so the cutoff stays.
+  ICING_ASSERT_OK(
+      deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(1 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest,
+       OptimizeKeepsPendingCutoffResetWithPurgeTimestampAsLowerBound) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ASSERT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+
+  ICING_ASSERT_OK(
+      deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(event2))));
+  // Lost DeletionEvents may have deletion timestamps after the purge
+  // timestamp, so the cutoff is still unknown and still needs a reset.
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(),
+              Eq(std::numeric_limits<int64_t>::max()));
+
+  // But event1 was purged, so the reset can't move the cutoff below the purge
+  // timestamp.
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/1 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(3 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest,
+       OptimizeWithPendingCutoffResetStillRequiresResetAfterRestart) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ASSERT_THAT(create_result.deletion_store->cutoff_needs_reset(), IsTrue());
+    ICING_ASSERT_OK(create_result.deletion_store->Put(event1));
+    ICING_ASSERT_OK(create_result.deletion_store->Optimize(
+        /*timestamp_ms=*/3 * kMillisPerMinute));
+  }
+
+  // The purge timestamp isn't trusted as the cutoff while it's unknown, so the
+  // reset is required again, but it is kept as a lower bound.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/1 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(3 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest,
+       OptimizeSwapFailureWithPendingCutoffResetKeepsPreviousLowerBound) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event3 = CreateDeletionEvent(
+      "uri3", "schema", /*deletion_timestamp_ms=*/6 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ASSERT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  ICING_ASSERT_OK(deletion_store->Put(event3));
+
+  // The first Optimize purges event1, so the cutoff can't be reset below its
+  // purge timestamp.
+  ICING_ASSERT_OK(
+      deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
+
+  // Fail the swap of the second Optimize after base_dir is moved away.
+  // Optimize should move the old files back.
+  EXPECT_CALL(mock_filesystem, SwapFiles).WillOnce(PartialSwapAction());
+  EXPECT_THAT(deletion_store->Optimize(/*timestamp_ms=*/5 * kMillisPerMinute),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+  EXPECT_THAT(deletion_store->is_initialized(), IsTrue());
+  EXPECT_THAT(
+      deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+      IsOkAndHolds(ElementsAre(EqualsProto(event2), EqualsProto(event3))));
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+
+  // The lower bound from the first Optimize still applies.
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/1 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(3 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest,
+       OptimizeKeepsPurgeTimestampAsLowerBoundIfInfoCannotBeReadAfterSwap) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ICING_ASSERT_OK(deletion_store->ResetCutoff(/*timestamp_ms=*/0));
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  ASSERT_THAT(deletion_store->cutoff_needs_reset(), IsFalse());
+
+  // The swap succeeds, but reading the swapped-in DeletionStoreInfo fails when
+  // Optimize re-initializes, so the cutoff needs to be reset even though it
+  // didn't before.
+  EXPECT_CALL(mock_filesystem, OpenForRead).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, OpenForRead(StrEq(DeletionStoreInfoPath())))
+      .WillOnce(Return(-1));
+  ICING_ASSERT_OK(
+      deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(event2))));
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+
+  // event1 was purged, so the reset can't move the cutoff below the purge
+  // timestamp.
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/1 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(3 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest,
+       OptimizeKeepsPurgeTimestampAsLowerBoundIfInfoUnreadableBeforeReset) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  {
+    MockFilesystem mock_filesystem;
+    ICING_ASSERT_OK_AND_ASSIGN(
+        DeletionStore::CreateResult create_result,
+        DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                              kCompressionThresholdBytes,
+                              protobuf_ports::kDefaultMemLevel));
+    DeletionStore* deletion_store = create_result.deletion_store.get();
+    ICING_ASSERT_OK(deletion_store->ResetCutoff(/*timestamp_ms=*/0));
+    ICING_ASSERT_OK(deletion_store->Put(event1));
+    ICING_ASSERT_OK(deletion_store->Put(event2));
+
+    EXPECT_CALL(mock_filesystem, OpenForRead).Times(AnyNumber());
+    EXPECT_CALL(mock_filesystem, OpenForRead(StrEq(DeletionStoreInfoPath())))
+        .WillOnce(Return(-1));
+    ICING_ASSERT_OK(
+        deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
+    ASSERT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  }
+
+  // The DeletionStore is re-initialized before the reset. The reset is still
+  // required, and the purge timestamp is still its lower bound.
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  ICING_ASSERT_OK(
+      deletion_store->ResetCutoff(/*timestamp_ms=*/1 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_timestamp_ms(), Eq(3 * kMillisPerMinute));
+}
+
+TEST_F(DeletionStoreTest,
+       OptimizeWithPendingCutoffResetDoesNotRewriteSwappedInInfo) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ASSERT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+
+  // The DeletionStoreInfo written into the temporary directory already
+  // requires a reset with the purge timestamp as its lower bound, so it isn't
+  // written again into base_dir after the swap.
+  EXPECT_CALL(mock_filesystem, RenameFile).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, RenameFile(_, StrEq(DeletionStoreInfoPath())))
+      .Times(0);
+  ICING_ASSERT_OK(
+      deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
 }
 
 }  // namespace

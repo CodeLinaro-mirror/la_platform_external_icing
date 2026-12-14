@@ -40,7 +40,7 @@ message GetDocumentChangesRequestProto {
 // The result of a call to IcingSearchEngine.GetDocumentChanges, containing the
 // set of documents that have been added, updated, or deleted after some
 // timestamp.
-// Next tag: 5
+// Next tag: 6
 message DocumentChangeResponseProto {
   optional StatusProto status = 1;
 
@@ -94,4 +94,14 @@ message DocumentChangeResponseProto {
   // The pagination token returned in this response to be used in the next call
   // to IcingSearchEngine.GetDocumentChanges.
   optional PaginationToken next_page_token = 4;
+
+  // Only set if deletions after the requested page_token.last_sync_timestamp_ms
+  // may be missing, e.g. because they were purged after their time to live or
+  // lost to data loss. Deletions at or before deletion_cutoff_timestamp_ms may
+  // be missing; deletions after it are all returned.
+  //
+  // If set, the caller may have missed deletions of documents it has seen, and
+  // should resync, e.g. by looking up every document it knows about. If unset,
+  // no deletions are missing.
+  optional int64 deletion_cutoff_timestamp_ms = 5;
 }

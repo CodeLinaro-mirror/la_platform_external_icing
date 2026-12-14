@@ -332,6 +332,11 @@ libtextclassifier3::StatusOr<DocumentStore::PutResult> DocumentStore::Put(
 int64_t DocumentStore::IssueTimestampMs() {
   last_issued_timestamp_ms_ = std::max(clock_.GetSystemTimeMilliseconds(),
                                        last_issued_timestamp_ms_ + 1);
+  // Record every issued timestamp in the header, including deletion
+  // timestamps, which are otherwise only in the DeletionStore. If the
+  // DeletionStore loses DeletionEvents, the restored last issued timestamp is
+  // then still at or after their deletion timestamps.
+  document_log_->SetLastIssuedTimestampMs(last_issued_timestamp_ms_);
   return last_issued_timestamp_ms_;
 }
 
@@ -352,13 +357,10 @@ libtextclassifier3::Status DocumentStore::SetDocumentOperationTimestamps(
   document->set_last_update_timestamp_ms(timestamp_ms);
   document->set_original_creation_timestamp_ms(
       existing_original_creation_timestamp_ms.value_or(timestamp_ms));
-  document_log_->SetLastIssuedTimestampMs(timestamp_ms);
   return libtextclassifier3::Status::OK;
 }
 
 void DocumentStore::RestoreLastIssuedTimestamp() {
-  // TODO(b/568469165): Also take the max with the deletion log's header value
-  // and its last entry once the deletion log is added.
   int64_t last_issued_timestamp = document_log_->GetLastIssuedTimestampMs();
 
   // Non-zero timestamps in the score cache are non-decreasing by document id,
@@ -376,6 +378,21 @@ void DocumentStore::RestoreLastIssuedTimestamp() {
       last_issued_timestamp =
           std::max(last_issued_timestamp, effective_last_update_timestamp_ms);
       break;
+    }
+  }
+
+  // Timestamps issued for deletions are only stored in the DeletionStore, which
+  // keeps the largest one even if its DeletionEvent was later purged or lost.
+  if (deletion_store_ != nullptr) {
+    libtextclassifier3::StatusOr<int64_t> max_deletion_timestamp_or =
+        deletion_store_->GetMaxDeletionTimestampMs();
+    if (max_deletion_timestamp_or.ok()) {
+      last_issued_timestamp = std::max(last_issued_timestamp,
+                                       max_deletion_timestamp_or.ValueOrDie());
+    } else {
+      ICING_LOG(WARNING) << "Failed to get the max recorded deletion timestamp "
+                            "from DeletionStore: "
+                         << max_deletion_timestamp_or.status().error_message();
     }
   }
   last_issued_timestamp_ms_ = last_issued_timestamp;

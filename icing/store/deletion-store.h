@@ -113,6 +113,22 @@ class DeletionStore {
   //   INTERNAL on I/O error.
   libtextclassifier3::Status Put(const DeletionEvent& deletion_event);
 
+  // Returns the largest deletion_timestamp_ms ever put into the DeletionStore,
+  // or 0 if nothing was ever put. This includes DeletionEvents that were later
+  // purged by Optimize or lost to data loss.
+  //
+  // Put records the largest deletion timestamp in the DeletionLog's header,
+  // and Optimize carries it over. Since the header can be reset (e.g. after a
+  // header checksum mismatch), this returns the larger of the header's value
+  // and the deletion timestamp of the last DeletionEvent, which is the largest
+  // remaining one as long as Put's ordering requirement was met.
+  //
+  // Returns:
+  //   The largest deletion timestamp on success.
+  //   FAILED_PRECONDITION if the DeletionStore is not initialized.
+  //   INTERNAL on I/O error.
+  libtextclassifier3::StatusOr<int64_t> GetMaxDeletionTimestampMs() const;
+
   // Returns all DeletionEvents for documents deleted after timestamp_ms
   // (deletion_timestamp_ms > timestamp_ms), in the order they were put.
   //
@@ -164,19 +180,26 @@ class DeletionStore {
       int max_changes) const;
 
   // Purges all DeletionEvents with deletion_timestamp_ms <= timestamp_ms, along
-  // with their DeletionIndexEntries.
+  // with their DeletionIndexEntries, and moves the cutoff (see
+  // cutoff_timestamp_ms()) forward to at least timestamp_ms. If nothing needs
+  // to be purged, the cutoff isn't moved.
   //
-  // The remaining DeletionEvents are copied into a new DeletionStore in a
-  // temporary directory, which is then swapped with base_dir. If the swap
-  // fails, the old files are restored to base_dir if needed and the
-  // DeletionStore is re-initialized from them. If the old files can't be
-  // restored, they are left in the temporary directory and the DeletionStore
-  // is re-initialized as empty. If the DeletionStore can't be re-initialized,
-  // it is left uninitialized and all subsequent calls return
+  // The remaining DeletionEvents and the new DeletionStoreInfo are written to a
+  // new DeletionStore in a temporary directory, which is then swapped with
+  // base_dir, so that the purged DeletionLog and the new cutoff are swapped in
+  // together. If the swap fails, the old files are restored to base_dir if
+  // needed and the DeletionStore is re-initialized from them. If the old files
+  // can't be restored, they are left in the temporary directory and the
+  // DeletionStore is re-initialized as empty, with the cutoff moved forward to
+  // the last deletion timestamp it had. If the DeletionStore can't be
+  // re-initialized, it is left uninitialized and all subsequent calls return
   // FAILED_PRECONDITION.
   //
-  // TODO(b/568469091): Persist and report cutoff timestamp_ms so that clients
-  // know the cutoff timestamp of DeletionLog between optimizes and crashes.
+  // If the cutoff needs to be reset (see cutoff_needs_reset()), it still needs
+  // to be reset afterwards, but the reset won't set it below the purge
+  // timestamp. Since the DeletionStore is re-initialized at the end, a reset
+  // can also become needed here, e.g. if the swapped-in DeletionStoreInfo
+  // can't be read, so callers must check cutoff_needs_reset() afterwards.
   //
   // Returns:
   //   OK on success.
@@ -193,9 +216,49 @@ class DeletionStore {
   // used until it is recreated.
   bool is_initialized() const { return initialized_; }
 
+  // Returns the cutoff: deletions with a deletion timestamp at or before it may
+  // be missing from the DeletionStore, e.g. because Optimize purged them or
+  // they were lost to data loss. Deletions after it are all in the
+  // DeletionStore.
+  //
+  // If the DeletionStore is not initialized (e.g. after a failed Optimize) or
+  // the cutoff needs to be reset (see cutoff_needs_reset()), it is unknown,
+  // so this returns the largest int64_t, i.e. any deletion may be missing.
+  int64_t cutoff_timestamp_ms() const;
+
+  // Returns whether the cutoff needs to be reset with ResetCutoff(). This is
+  // the case if, on initialization, the DeletionStore was new, its DeletionLog
+  // lost data, or its DeletionStoreInfo was missing or corrupted. In all these
+  // cases, DeletionEvents may have been lost without the DeletionStore knowing
+  // their deletion timestamps, so it can't bound the cutoff by itself.
+  //
+  // The need for a reset is persisted, so it survives restarts until
+  // ResetCutoff() succeeds, even if the DeletionLog was repaired in between.
+  //
+  // Callers must check this, and call ResetCutoff() if needed, after anything
+  // that (re-)initializes the DeletionStore, i.e. Create() and Optimize().
+  bool cutoff_needs_reset() const { return cutoff_needs_reset_; }
+
+  // Resets the cutoff to the larger of timestamp_ms and the last persisted
+  // cutoff (if any). timestamp_ms must be at or after the deletion timestamp
+  // of any DeletionEvent that may have been lost, e.g. the largest timestamp
+  // ever issued for a deletion. No-op if the cutoff doesn't need to be reset.
+  //
+  // Returns:
+  //   OK on success.
+  //   FAILED_PRECONDITION if the DeletionStore is not initialized.
+  //   INTERNAL on I/O error. The new cutoff is still used, but it may not be
+  //     persisted, in which case the next initialization requires another
+  //     reset.
+  libtextclassifier3::Status ResetCutoff(int64_t timestamp_ms);
+
   // Returns the filename of the DeletionIndex, without any directory prefixes.
   // Used mainly for testing purposes.
   static std::string GetDeletionIndexFilename();
+
+  // Returns the filename of the DeletionStoreInfo, without any directory
+  // prefixes. Used mainly for testing purposes.
+  static std::string GetDeletionStoreInfoFilename();
 
  private:
   // Use DeletionStore::Create() to instantiate.
@@ -307,6 +370,55 @@ class DeletionStore {
       int64_t timestamp_ms, const std::unordered_set<std::string>& schemas,
       int64_t max_events) const;
 
+  // Where the DeletionStore files ended up after SwapInOptimizedFiles().
+  enum class SwapOutcome {
+    // The optimized files from temp_dir are now in base_dir.
+    kSwapped,
+    // The swap failed, but base_dir still (or again) holds the old files.
+    kRestored,
+    // The swap failed and the old files couldn't be moved back, so they are
+    // left in temp_dir and base_dir is empty.
+    kStranded,
+  };
+
+  // Swaps the optimized files in temp_dir into base_dir. If SwapFiles fails
+  // partway and base_dir is gone, moves the old files back from temp_dir. If
+  // that fails too, leaves them in temp_dir and recreates an empty base_dir.
+  // Otherwise, deletes temp_dir.
+  //
+  // Returns:
+  //   The SwapOutcome on success.
+  //   INTERNAL if base_dir is gone and couldn't be recreated.
+  libtextclassifier3::StatusOr<SwapOutcome> SwapInOptimizedFiles(
+      const std::string& temp_dir);
+
+  // Fixes up the cutoff that Initialize() loaded at the end of Optimize, so
+  // that it is at least lower_bound_ms and still needs a reset if it did
+  // before the swap. Persists it if it changed.
+  void RestoreCutoffAfterOptimize(SwapOutcome outcome,
+                                  bool previous_cutoff_needs_reset,
+                                  int64_t lower_bound_ms);
+
+  // Reads the DeletionStoreInfo from dir.
+  //
+  // Returns:
+  //   The DeletionStoreInfo on success.
+  //   NOT_FOUND if the file doesn't exist or is empty.
+  //   INTERNAL on I/O error or if the file is corrupted.
+  libtextclassifier3::StatusOr<DeletionStoreInfo> ReadInfo(
+      const std::string& dir) const;
+
+  // Writes info to dir. The info is first written to a temporary file, which
+  // is then renamed over the existing file, so that if writing fails or is
+  // interrupted, the previous DeletionStoreInfo (and its cutoff_timestamp_ms
+  // lower bound) stays intact.
+  //
+  // Returns:
+  //   OK on success.
+  //   INTERNAL on I/O error.
+  libtextclassifier3::Status WriteInfo(const std::string& dir,
+                                       const DeletionStoreInfo& info) const;
+
   const Filesystem* const filesystem_;
   const std::string base_dir_;
 
@@ -327,6 +439,13 @@ class DeletionStore {
   // Derived from deletion_log_. Holds one DeletionIndexEntry per DeletionEvent,
   // in the same order as deletion_log_.
   std::unique_ptr<FileBackedVector<DeletionIndexEntry>> deletion_index_;
+
+  // The last persisted DeletionStoreInfo, or the default instance if there is
+  // none.
+  DeletionStoreInfo info_;
+
+  // Whether the cutoff in info_ can't be trusted until ResetCutoff() is called.
+  bool cutoff_needs_reset_ = false;
 };
 
 }  // namespace lib

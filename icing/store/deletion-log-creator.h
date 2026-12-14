@@ -34,7 +34,7 @@ class DeletionLogCreator {
     // Contains the deletion log.
     PortableFileBackedProtoLog<DeletionEvent>::CreateResult log_create_result;
 
-    // Whether the created file is new.
+    // Whether the created file is new, i.e. it didn't exist or was empty.
     // Callers should also check that log_create_result.data_loss == NONE before
     // using derived data.
     bool new_file;
