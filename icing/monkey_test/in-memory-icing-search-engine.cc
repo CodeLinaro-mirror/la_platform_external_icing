@@ -264,6 +264,10 @@ InMemoryIcingSearchEngine::GetPropertyJoinableInfo(
   return std::nullopt;
 }
 
+void InMemoryIcingSearchEngine::ClearPaginatedResults() {
+  paginated_results_map_.clear();
+}
+
 void InMemoryIcingSearchEngine::SetSchema(SchemaProto schema) {
   schema_ = std::make_unique<SchemaProto>(std::move(schema));
   property_config_map_.clear();

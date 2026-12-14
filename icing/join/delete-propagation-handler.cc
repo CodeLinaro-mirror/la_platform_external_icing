@@ -60,7 +60,8 @@ DeletePropagationHandler::Create(
 
 libtextclassifier3::StatusOr<DocumentGroupInfo>
 DeletePropagationHandler::Handle(
-    const std::unordered_set<DocumentId>& parent_doc_ids) {
+    const std::unordered_set<DocumentId>& parent_doc_ids,
+    bool ignore_deletion_event_failure) {
   ICING_ASSIGN_OR_RETURN(
       std::unordered_set<DocumentId> propagated_child_doc_ids,
       GetPropagatedChildDocumentIds(parent_doc_ids));
@@ -68,7 +69,8 @@ DeletePropagationHandler::Handle(
   // Delete all propagated child documents.
   DocumentGroupInfo deleted_doc_group_info;
   for (DocumentId child_doc_id : propagated_child_doc_ids) {
-    auto deleted_doc_metadata_or = document_store_.ForceDelete(child_doc_id);
+    auto deleted_doc_metadata_or = document_store_.ForceDelete(
+        child_doc_id, ignore_deletion_event_failure);
     if (!deleted_doc_metadata_or.ok()) {
       if (absl_ports::IsNotFound(deleted_doc_metadata_or.status())) {
         // The child document has already been deleted or expired, so skip the

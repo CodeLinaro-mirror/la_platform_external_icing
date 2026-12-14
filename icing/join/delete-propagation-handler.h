@@ -47,11 +47,15 @@ class DeletePropagationHandler {
   // Note: this function DOES NOT handle parent_doc_ids' deletion. Instead, it
   //   only deletes the propagated child documents.
   //
+  // Child documents are deleted with DocumentStore::ForceDelete(), with
+  // ignore_deletion_event_failure.
+  //
   // Returns:
   //   - A DocumentGroupInfo of deleted child documents on success.
   //   - INTERNAL_ERROR on any I/O errors.
   libtextclassifier3::StatusOr<DocumentGroupInfo> Handle(
-      const std::unordered_set<DocumentId>& parent_doc_ids);
+      const std::unordered_set<DocumentId>& parent_doc_ids,
+      bool ignore_deletion_event_failure = false);
 
  private:
   explicit DeletePropagationHandler(
