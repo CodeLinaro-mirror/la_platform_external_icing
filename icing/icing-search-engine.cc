@@ -1311,7 +1311,11 @@ libtextclassifier3::Status IcingSearchEngine::InitializeMembers(
     // Call HandleExpiredDocumentsLocked() to handle documents that expire
     // during Icing was off. This function will reschedule another task with the
     // next expiration timestamp and activate the task.
-    HandleExpiredDocumentsResultProto result = HandleExpiredDocumentsLocked();
+    //
+    // Failing to put a DeletionEvent only logs, since failing here fails
+    // initialization, which makes the client reset all data.
+    HandleExpiredDocumentsResultProto result = HandleExpiredDocumentsLocked(
+        /*ignore_deletion_event_failure=*/true);
     if (result.status().code() != StatusProto::OK) {
       ICING_LOG(ERROR) << "Failed to handle expired documents during "
                           "initialization: "
@@ -1364,14 +1368,24 @@ libtextclassifier3::Status IcingSearchEngine::InitializeDeletionStore() {
   document_store_.reset();
   deletion_store_.reset();
 
+  const std::string deletion_dir =
+      MakeDeletionDirectoryPath(options_.base_dir());
   if (!feature_flags_.enable_offline_observers()) {
-    // TODO(b/568469091): Consider deleting the deletion store directory, since
-    // it won't have any deletions until offline observers are enabled again.
+    // DeletionEvents may contain user data (namespaces and uris), and Optimize
+    // won't purge them while offline observers are disabled, so they must be
+    // wiped for privacy (b/592718036). A failure here is retried on the next
+    // Initialize(), so don't fail Initialize() over it.
+    // On flag reenablement, the deletion history will be missing deletions from
+    // when observers were disabled.
+    libtextclassifier3::Status discard_status =
+        DeletionStore::Discard(*filesystem_, deletion_dir);
+    if (!discard_status.ok()) {
+      ICING_LOG(WARNING) << "Failed to discard DeletionStore: "
+                         << discard_status.error_message();
+    }
     return libtextclassifier3::Status::OK;
   }
 
-  const std::string deletion_dir =
-      MakeDeletionDirectoryPath(options_.base_dir());
   // Make sure the sub-directory exists
   if (!filesystem_->CreateDirectoryRecursively(deletion_dir.c_str())) {
     return absl_ports::InternalError(
@@ -1426,6 +1440,11 @@ libtextclassifier3::Status IcingSearchEngine::OptimizeDeletionStore() {
       clock_->GetSystemTimeMilliseconds() - kDeletionEventTimeToLiveMs;
   libtextclassifier3::Status status =
       deletion_store_->Optimize(cutoff_timestamp_ms);
+  if (deletion_store_->is_initialized()) {
+    // Optimize re-initializes deletion_store_, which may require its cutoff to
+    // be reset, e.g. if the swapped-in DeletionStoreInfo can't be read.
+    ResetDeletionStoreCutoffIfNeeded();
+  }
   if (status.ok()) {
     return libtextclassifier3::Status::OK;
   }
@@ -1480,7 +1499,36 @@ libtextclassifier3::StatusOr<bool> IcingSearchEngine::InitializeDocumentStore(
       std::move(create_result_or).ValueOrDie();
 
   document_store_ = std::move(create_result.document_store);
+  ResetDeletionStoreCutoffIfNeeded();
   return create_result.derived_files_regenerated;
+}
+
+void IcingSearchEngine::ResetDeletionStoreCutoffIfNeeded() {
+  if (deletion_store_ == nullptr || document_store_ == nullptr ||
+      !deletion_store_->cutoff_needs_reset()) {
+    return;
+  }
+  // The DeletionStore is new or lost DeletionEvents without knowing their
+  // deletion timestamps. The last issued timestamp is at or after every
+  // timestamp that was persisted, including deletion timestamps.
+  //
+  // TODO(b/592717561): This isn't an upper bound in every case, so callers may
+  // not be told that deletions are missing:
+  //   - After a crash, timestamps issued since the last persist may be newer
+  //     than the restored last issued timestamp.
+  //   - After Reset(), the schema-lost wipe in Initialize(), or the
+  //     failed-init wipe in CheckInitMarkerFile(), the DocumentStore is new,
+  //     so the last issued timestamp is 0, but callers may still hold tokens
+  //     from before the wipe.
+  //   - Deletions made while offline observers were disabled are never
+  //     recorded (see also b/592718036).
+  libtextclassifier3::Status reset_status =
+      deletion_store_->ResetCutoff(document_store_->last_issued_timestamp_ms());
+  if (!reset_status.ok()) {
+    // The new cutoff is still used, so the rest of Icing is unaffected.
+    ICING_LOG(WARNING) << "Failed to persist the DeletionStore cutoff: "
+                       << reset_status.error_message();
+  }
 }
 
 libtextclassifier3::Status IcingSearchEngine::InitializeBlobStore(
@@ -2371,9 +2419,11 @@ PutResultProto IcingSearchEngine::PutLocked(DocumentProto&& document,
 
   if (!index_status.ok()) {
     // If we encountered a failure or cannot resolve an internal error while
-    // indexing this document, then mark it as deleted.
+    // indexing this document, then mark it as deleted. Failing to put a
+    // DeletionEvent only logs, since failing to delete wipes out all data.
     libtextclassifier3::Status delete_status =
-        document_store_->Delete(document_id, current_time_ms);
+        document_store_->Delete(document_id, current_time_ms,
+                                /*ignore_deletion_event_failure=*/true);
     if (!delete_status.ok()) {
       // This is pretty dire (and, hopefully, unlikely). We can't roll back the
       // document that we just added. Wipeout the whole database.
@@ -2655,6 +2705,12 @@ DocumentChangeResponseProto IcingSearchEngine::GetDocumentChanges(
   }
   result_proto =
       BuildDocumentChangeResponse(merged_or.ValueOrDie(), timestamp_ms);
+  // Deletions after the cutoff are all in the DeletionStore, so deletions after
+  // timestamp_ms can only be missing if timestamp_ms is before the cutoff.
+  int64_t deletion_cutoff_timestamp_ms = deletion_store_->cutoff_timestamp_ms();
+  if (timestamp_ms < deletion_cutoff_timestamp_ms) {
+    result_proto.set_deletion_cutoff_timestamp_ms(deletion_cutoff_timestamp_ms);
+  }
   result_proto.mutable_status()->set_code(StatusProto::OK);
   return result_proto;
 }
@@ -3005,7 +3061,8 @@ IcingSearchEngine::PropagateDelete(
     const QualifiedIdJoinIndex* qualified_id_join_index,
     DocumentStore* document_store,
     const std::unordered_set<DocumentId>& deleted_document_ids,
-    int64_t current_time_ms, bool enable_delete_propagation_from) {
+    int64_t current_time_ms, bool enable_delete_propagation_from,
+    bool ignore_deletion_event_failure) {
   if (!enable_delete_propagation_from || deleted_document_ids.empty()) {
     // No-op if delete propagation is disabled or no deleted document ids, so
     // return an empty map.
@@ -3016,17 +3073,18 @@ IcingSearchEngine::PropagateDelete(
       DeletePropagationHandler delete_propagation_handler,
       DeletePropagationHandler::Create(schema_store, qualified_id_join_index,
                                        document_store, current_time_ms));
-  return delete_propagation_handler.Handle(deleted_document_ids);
+  return delete_propagation_handler.Handle(deleted_document_ids,
+                                           ignore_deletion_event_failure);
 }
 
 libtextclassifier3::StatusOr<DocumentGroupInfo>
 IcingSearchEngine::PropagateDelete(
     const std::unordered_set<DocumentId>& deleted_document_ids,
-    int64_t current_time_ms) {
-  return PropagateDelete(schema_store_.get(), qualified_id_join_index_.get(),
-                         document_store_.get(), deleted_document_ids,
-                         current_time_ms,
-                         options_.enable_delete_propagation_from());
+    int64_t current_time_ms, bool ignore_deletion_event_failure) {
+  return PropagateDelete(
+      schema_store_.get(), qualified_id_join_index_.get(),
+      document_store_.get(), deleted_document_ids, current_time_ms,
+      options_.enable_delete_propagation_from(), ignore_deletion_event_failure);
 }
 
 PersistToDiskResultProto IcingSearchEngine::PersistToDisk(
@@ -5132,7 +5190,8 @@ HandleExpiredDocumentsResultProto IcingSearchEngine::HandleExpiredDocuments() {
 }
 
 HandleExpiredDocumentsResultProto
-IcingSearchEngine::HandleExpiredDocumentsLocked() {
+IcingSearchEngine::HandleExpiredDocumentsLocked(
+    bool ignore_deletion_event_failure) {
   HandleExpiredDocumentsResultProto result_proto;
   StatusProto* result_status = result_proto.mutable_status();
 
@@ -5151,8 +5210,8 @@ IcingSearchEngine::HandleExpiredDocumentsLocked() {
 
   int64_t current_time_ms = clock_->GetSystemTimeMilliseconds();
   // Step 1: purge expired documents.
-  auto expired_docs_group_info_or =
-      document_store_->PurgeExpiredDocuments(current_time_ms);
+  auto expired_docs_group_info_or = document_store_->PurgeExpiredDocuments(
+      current_time_ms, ignore_deletion_event_failure);
   if (!expired_docs_group_info_or.ok()) {
     TransformStatus(expired_docs_group_info_or.status(), result_status);
     return result_proto;
@@ -5164,8 +5223,8 @@ IcingSearchEngine::HandleExpiredDocumentsLocked() {
   std::unordered_set<DocumentId> expired_doc_ids =
       expired_docs_group_info.GetAllDocumentIds();
 
-  auto propagated_deleted_docs_group_info_or =
-      PropagateDelete(expired_doc_ids, current_time_ms);
+  auto propagated_deleted_docs_group_info_or = PropagateDelete(
+      expired_doc_ids, current_time_ms, ignore_deletion_event_failure);
   if (!propagated_deleted_docs_group_info_or.ok()) {
     TransformStatus(propagated_deleted_docs_group_info_or.status(),
                     result_status);

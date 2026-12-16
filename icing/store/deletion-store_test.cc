@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -292,6 +293,36 @@ TEST_F(DeletionStoreTest, PersistToDisk) {
   ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
                              CreateStore());
   ICING_EXPECT_OK(create_result.deletion_store->PersistToDisk());
+}
+
+TEST_F(DeletionStoreTest, DiscardDeletesBaseDirAndOptimizeTempDirs) {
+  {
+    ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                               CreateStore());
+    ICING_ASSERT_OK(create_result.deletion_store->Put(
+        CreateDeletionEvent("uri", "Email", /*deletion_timestamp_ms=*/10,
+                            /*update_timestamp_ms=*/5)));
+  }
+  // Simulate temporary directories left behind by an interrupted Optimize.
+  std::string swap_temp_dir = absl_ports::StrCat(OptimizeTempDir(), ".tmp");
+  ASSERT_TRUE(
+      filesystem_.CreateDirectoryRecursively(OptimizeTempDir().c_str()));
+  ASSERT_TRUE(filesystem_.CreateDirectoryRecursively(swap_temp_dir.c_str()));
+
+  ICING_EXPECT_OK(DeletionStore::Discard(filesystem_, base_dir_));
+
+  EXPECT_THAT(filesystem_.DirectoryExists(base_dir_.c_str()), IsFalse());
+  EXPECT_THAT(filesystem_.DirectoryExists(OptimizeTempDir().c_str()),
+              IsFalse());
+  EXPECT_THAT(filesystem_.DirectoryExists(swap_temp_dir.c_str()), IsFalse());
+}
+
+TEST_F(DeletionStoreTest, DiscardSucceedsIfDirectoriesDontExist) {
+  ASSERT_TRUE(filesystem_.DeleteDirectoryRecursively(base_dir_.c_str()));
+
+  ICING_EXPECT_OK(DeletionStore::Discard(filesystem_, base_dir_));
+
+  EXPECT_THAT(filesystem_.DirectoryExists(base_dir_.c_str()), IsFalse());
 }
 
 TEST_F(DeletionStoreTest, RecreateStore) {
@@ -955,6 +986,144 @@ TEST_F(DeletionStoreTest, GetDocumentChangesReturnsDeletionsAfterTimestamp) {
                   /*max_changes=*/10));
   EXPECT_THAT(result.changes, IsEmpty());
   EXPECT_FALSE(result.has_more_changes());
+}
+
+TEST_F(DeletionStoreTest, FindLastDeletionTimestampMsEmptyStore) {
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/0,
+                  /*max_timestamp_ms=*/10 * kMillisPerMinute,
+                  /*schemas=*/{}),
+              IsOkAndHolds(Eq(std::nullopt)));
+}
+
+// Returns the newest deletion at or before max_timestamp_ms, checking exact
+// timestamps within the same minute.
+TEST_F(DeletionStoreTest,
+       FindLastDeletionTimestampMsReturnsNewestAtOrBeforeMaxTimestamp) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema1", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema2", /*deletion_timestamp_ms=*/3 * kMillisPerMinute + 10,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event3 = CreateDeletionEvent(
+      "uri3", "schema1", /*deletion_timestamp_ms=*/3 * kMillisPerMinute + 20,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  ICING_ASSERT_OK(deletion_store->Put(event3));
+
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/0,
+                  /*max_timestamp_ms=*/10 * kMillisPerMinute,
+                  /*schemas=*/{}),
+              IsOkAndHolds(Optional(3 * kMillisPerMinute + 20)));
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/0,
+                  /*max_timestamp_ms=*/3 * kMillisPerMinute + 19,
+                  /*schemas=*/{}),
+              IsOkAndHolds(Optional(3 * kMillisPerMinute + 10)));
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/0,
+                  /*max_timestamp_ms=*/3 * kMillisPerMinute + 9,
+                  /*schemas=*/{}),
+              IsOkAndHolds(Optional(2 * kMillisPerMinute)));
+}
+
+// Deletions at or before timestamp_ms don't count.
+TEST_F(DeletionStoreTest,
+       FindLastDeletionTimestampMsExcludesDeletionsAtOrBeforeTimestamp) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema1", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema2", /*deletion_timestamp_ms=*/3 * kMillisPerMinute + 10,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event3 = CreateDeletionEvent(
+      "uri3", "schema1", /*deletion_timestamp_ms=*/3 * kMillisPerMinute + 20,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  ICING_ASSERT_OK(deletion_store->Put(event3));
+
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/2 * kMillisPerMinute,
+                  /*max_timestamp_ms=*/3 * kMillisPerMinute + 9,
+                  /*schemas=*/{}),
+              IsOkAndHolds(Eq(std::nullopt)));
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/3 * kMillisPerMinute + 20,
+                  /*max_timestamp_ms=*/10 * kMillisPerMinute,
+                  /*schemas=*/{}),
+              IsOkAndHolds(Eq(std::nullopt)));
+}
+
+// An empty range has no deletions.
+TEST_F(DeletionStoreTest, FindLastDeletionTimestampMsEmptyRange) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema1", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema2", /*deletion_timestamp_ms=*/3 * kMillisPerMinute + 10,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event3 = CreateDeletionEvent(
+      "uri3", "schema1", /*deletion_timestamp_ms=*/3 * kMillisPerMinute + 20,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  ICING_ASSERT_OK(deletion_store->Put(event3));
+
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/10 * kMillisPerMinute,
+                  /*max_timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(Eq(std::nullopt)));
+}
+
+// Only deletions of the given schemas count.
+TEST_F(DeletionStoreTest, FindLastDeletionTimestampMsFiltersBySchema) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema1", /*deletion_timestamp_ms=*/2 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event2 = CreateDeletionEvent(
+      "uri2", "schema2", /*deletion_timestamp_ms=*/3 * kMillisPerMinute + 10,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  DeletionEvent event3 = CreateDeletionEvent(
+      "uri3", "schema1", /*deletion_timestamp_ms=*/3 * kMillisPerMinute + 20,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  ICING_ASSERT_OK_AND_ASSIGN(DeletionStore::CreateResult create_result,
+                             CreateStore());
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+  ICING_ASSERT_OK(deletion_store->Put(event1));
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  ICING_ASSERT_OK(deletion_store->Put(event3));
+
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/0,
+                  /*max_timestamp_ms=*/10 * kMillisPerMinute,
+                  /*schemas=*/{"schema2"}),
+              IsOkAndHolds(Optional(3 * kMillisPerMinute + 10)));
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/0,
+                  /*max_timestamp_ms=*/3 * kMillisPerMinute + 19,
+                  /*schemas=*/{"schema1"}),
+              IsOkAndHolds(Optional(2 * kMillisPerMinute)));
+  EXPECT_THAT(deletion_store->FindLastDeletionTimestampMs(
+                  /*timestamp_ms=*/0,
+                  /*max_timestamp_ms=*/10 * kMillisPerMinute,
+                  /*schemas=*/{"nonexistent"}),
+              IsOkAndHolds(Eq(std::nullopt)));
 }
 
 TEST_F(DeletionStoreTest, GetDocumentChangesFiltersBySchema) {
@@ -2068,6 +2237,216 @@ TEST_F(DeletionStoreTest,
   ICING_ASSERT_OK(
       deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
   EXPECT_THAT(deletion_store->cutoff_needs_reset(), IsTrue());
+}
+
+TEST_F(DeletionStoreTest, PutAppendsEntryMissingFromFailedPut) {
+  DeletionEvent event1 = CreateDeletionEvent("uri1", "schema1",
+                                             /*deletion_timestamp_ms=*/120000,
+                                             /*update_timestamp_ms=*/60000);
+  DeletionEvent event2 = CreateDeletionEvent("uri2", "schema2",
+                                             /*deletion_timestamp_ms=*/270000,
+                                             /*update_timestamp_ms=*/210000);
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+
+  // The first Append grows the DeletionIndex file, so failing to open it for
+  // appending once fails the Append after event1 is written to the
+  // DeletionLog. Later attempts to open it succeed. The DeletionIndex is never
+  // regenerated.
+  EXPECT_CALL(mock_filesystem, OpenForAppend).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, OpenForAppend(StrEq(DeletionIndexPath())))
+      .WillOnce(Return(-1))
+      .WillRepeatedly([this](const char* file_name) {
+        return filesystem_.OpenForAppend(file_name);
+      });
+  EXPECT_CALL(mock_filesystem, DeleteFile).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, DeleteFile(StrEq(DeletionIndexPath())))
+      .Times(0);
+  EXPECT_THAT(deletion_store->Put(event1),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              StatusIs(libtextclassifier3::StatusCode::FAILED_PRECONDITION));
+
+  // The next Put appends event1's missing DeletionIndexEntry before event2's.
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(event1),
+                                       EqualsProto(event2))));
+}
+
+TEST_F(DeletionStoreTest, FailedAppendDoesNotLeaveGapInDeletionIndex) {
+  DeletionEvent event1 = CreateDeletionEvent("uri1", "schema1",
+                                             /*deletion_timestamp_ms=*/120000,
+                                             /*update_timestamp_ms=*/60000);
+  DeletionEvent event2 = CreateDeletionEvent("uri2", "schema2",
+                                             /*deletion_timestamp_ms=*/270000,
+                                             /*update_timestamp_ms=*/210000);
+  // Declared before mock_filesystem and create_result, so that it outlives the
+  // DeletionStore, whose destructor may call the mocked OpenForAppend below.
+  bool fail_deletion_index_growth = true;
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+
+  // Fail every attempt to grow the DeletionIndex file, so that both the Append
+  // and appending the missing DeletionIndexEntry in the next Put fail.
+  EXPECT_CALL(mock_filesystem, OpenForAppend).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, OpenForAppend(StrEq(DeletionIndexPath())))
+      .WillRepeatedly([this, &fail_deletion_index_growth](
+                          const char* file_name) {
+        return fail_deletion_index_growth ? -1
+                                          : filesystem_.OpenForAppend(file_name);
+      });
+  // event1 is written to the DeletionLog, but not to the DeletionIndex.
+  EXPECT_THAT(deletion_store->Put(event1),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+  // Reads fail rather than return results missing event1.
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              StatusIs(libtextclassifier3::StatusCode::FAILED_PRECONDITION));
+  EXPECT_THAT(
+      deletion_store->GetDocumentChanges(/*timestamp_ms=*/0, /*schemas=*/{},
+                                         /*max_changes=*/10),
+      StatusIs(libtextclassifier3::StatusCode::FAILED_PRECONDITION));
+  // Put doesn't append event2 after the missing DeletionIndexEntry.
+  EXPECT_THAT(deletion_store->Put(event2),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+
+  // Once the filesystem issue is fixed, the next Put appends the missing
+  // DeletionIndexEntry for event1 before appending event2's, so event1 isn't
+  // lost.
+  fail_deletion_index_growth = false;
+  ICING_ASSERT_OK(deletion_store->Put(event2));
+  EXPECT_THAT(
+      deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+      IsOkAndHolds(ElementsAre(EqualsProto(event1), EqualsProto(event2))));
+  ICING_ASSERT_OK(deletion_store->PersistToDisk());
+  create_result.deletion_store.reset();
+
+  ICING_ASSERT_OK_AND_ASSIGN(LogContents log_contents, ReadDeletionLog());
+  EXPECT_THAT(log_contents.events,
+              ElementsAre(EqualsProto(event1), EqualsProto(event2)));
+  EXPECT_THAT(
+      ReadDeletionIndex(),
+      IsOkAndHolds(ElementsAre(
+          ExpectedDeletionIndexEntry(event1, log_contents.offsets[0]),
+          ExpectedDeletionIndexEntry(event2, log_contents.offsets[1]))));
+}
+
+TEST_F(DeletionStoreTest, PersistToDiskAppendsMissingDeletionIndexEntries) {
+  DeletionEvent event1 = CreateDeletionEvent("uri1", "schema1",
+                                             /*deletion_timestamp_ms=*/120000,
+                                             /*update_timestamp_ms=*/60000);
+  // Declared before mock_filesystem and create_result, so that it outlives the
+  // DeletionStore, whose destructor may call the mocked OpenForAppend below.
+  bool fail_deletion_index_growth = true;
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+
+  // Fail growing the DeletionIndex file, so that Put leaves the DeletionIndex
+  // missing event1's DeletionIndexEntry.
+  EXPECT_CALL(mock_filesystem, OpenForAppend).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, OpenForAppend(StrEq(DeletionIndexPath())))
+      .WillRepeatedly([this, &fail_deletion_index_growth](
+                          const char* file_name) {
+        return fail_deletion_index_growth ? -1
+                                          : filesystem_.OpenForAppend(file_name);
+      });
+  ASSERT_THAT(deletion_store->Put(event1),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+  EXPECT_THAT(deletion_store->PersistToDisk(),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+
+  fail_deletion_index_growth = false;
+  ICING_ASSERT_OK(deletion_store->PersistToDisk());
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(event1))));
+}
+
+TEST_F(DeletionStoreTest,
+       GetMaxDeletionTimestampMsIncludesDeletionEventMissingFromDeletionIndex) {
+  DeletionEvent event1 = CreateDeletionEvent("uri1", "schema1",
+                                             /*deletion_timestamp_ms=*/120000,
+                                             /*update_timestamp_ms=*/60000);
+  // Declared before mock_filesystem and create_result, so that it outlives the
+  // DeletionStore, whose destructor may call the mocked OpenForAppend below.
+  bool fail_deletion_index_growth = true;
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+
+  // Fail growing the DeletionIndex file, so that event1 is written to the
+  // DeletionLog but its DeletionIndexEntry is missing.
+  EXPECT_CALL(mock_filesystem, OpenForAppend).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, OpenForAppend(StrEq(DeletionIndexPath())))
+      .WillRepeatedly([this, &fail_deletion_index_growth](
+                          const char* file_name) {
+        return fail_deletion_index_growth ? -1
+                                          : filesystem_.OpenForAppend(file_name);
+      });
+  ASSERT_THAT(deletion_store->Put(event1),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+
+  // event1's deletion timestamp is recorded in the DeletionLog header.
+  EXPECT_THAT(deletion_store->GetMaxDeletionTimestampMs(),
+              IsOkAndHolds(120000));
+
+}
+
+TEST_F(DeletionStoreTest, OptimizeAppendsMissingDeletionIndexEntries) {
+  DeletionEvent event1 = CreateDeletionEvent(
+      "uri1", "schema", /*deletion_timestamp_ms=*/4 * kMillisPerMinute,
+      /*update_timestamp_ms=*/1 * kMillisPerMinute);
+  // Declared before mock_filesystem and create_result, so that it outlives the
+  // DeletionStore, whose destructor may call the mocked OpenForAppend below.
+  bool fail_deletion_index_growth = true;
+  MockFilesystem mock_filesystem;
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DeletionStore::CreateResult create_result,
+      DeletionStore::Create(&mock_filesystem, base_dir_, kCompressionLevel,
+                            kCompressionThresholdBytes,
+                            protobuf_ports::kDefaultMemLevel));
+  DeletionStore* deletion_store = create_result.deletion_store.get();
+
+  // Fail growing the DeletionIndex file, so that Put leaves the DeletionIndex
+  // missing event1's DeletionIndexEntry.
+  EXPECT_CALL(mock_filesystem, OpenForAppend).Times(AnyNumber());
+  EXPECT_CALL(mock_filesystem, OpenForAppend(StrEq(DeletionIndexPath())))
+      .WillRepeatedly([this, &fail_deletion_index_growth](
+                          const char* file_name) {
+        return fail_deletion_index_growth ? -1
+                                          : filesystem_.OpenForAppend(file_name);
+      });
+  ASSERT_THAT(deletion_store->Put(event1),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+  EXPECT_THAT(deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute),
+              StatusIs(libtextclassifier3::StatusCode::INTERNAL));
+
+  // Once the filesystem issue is fixed, Optimize appends the missing
+  // DeletionIndexEntry, so event1, which is after the cutoff, is kept and can
+  // be read again.
+  fail_deletion_index_growth = false;
+  ICING_ASSERT_OK(
+      deletion_store->Optimize(/*timestamp_ms=*/3 * kMillisPerMinute));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(event1))));
 }
 
 }  // namespace

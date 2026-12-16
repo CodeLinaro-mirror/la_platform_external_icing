@@ -17,8 +17,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -66,6 +69,12 @@ std::string MakeOptimizeTempDirectoryName(const std::string& base_dir) {
   return absl_ports::StrCat(base_dir, "_optimize_tmp");
 }
 
+// SwapFiles uses this intermediate directory, and may leave it behind if it
+// fails.
+std::string MakeSwapTempDirectoryName(const std::string& temp_dir) {
+  return absl_ports::StrCat(temp_dir, ".tmp");
+}
+
 DeletionIndexEntry CreateDeletionIndexEntry(const DeletionEvent& deletion_event,
                                             int64_t offset) {
   return DeletionIndexEntry(
@@ -85,6 +94,20 @@ std::string DeletionStore::GetDeletionIndexFilename() {
 
 std::string DeletionStore::GetDeletionStoreInfoFilename() {
   return kDeletionStoreInfoFilename;
+}
+
+libtextclassifier3::Status DeletionStore::Discard(const Filesystem& filesystem,
+                                                  const std::string& base_dir) {
+  std::string temp_dir = MakeOptimizeTempDirectoryName(base_dir);
+  std::string swap_temp_dir = MakeSwapTempDirectoryName(temp_dir);
+  for (const std::string& dir : {base_dir, temp_dir, swap_temp_dir}) {
+    if (filesystem.DirectoryExists(dir.c_str()) &&
+        !filesystem.DeleteDirectoryRecursively(dir.c_str())) {
+      return absl_ports::InternalError(
+          absl_ports::StrCat("Failed to delete directory: ", dir));
+    }
+  }
+  return libtextclassifier3::Status::OK;
 }
 
 libtextclassifier3::StatusOr<DeletionStore::CreateResult> DeletionStore::Create(
@@ -130,6 +153,7 @@ DeletionStore::~DeletionStore() {
 
 libtextclassifier3::StatusOr<DeletionStore::InitializeResult>
 DeletionStore::Initialize() {
+  deletion_index_missing_trailing_entries_ = false;
   auto create_result_or = DeletionLogCreator::Create(
       filesystem_, base_dir_, compression_level_, compression_threshold_bytes_,
       compression_mem_level_, enable_compression_mem_level_);
@@ -261,19 +285,10 @@ libtextclassifier3::Status DeletionStore::InitializeExistingDeletionIndex() {
         "DeletionIndex has no entries for the non-empty DeletionLog.");
   }
 
-  // 2. Verify that the last DeletionIndexEntry points to a valid DeletionEvent,
-  // regardless of whether we truncated any entries.
-  const DeletionIndexEntry& last_entry =
-      deletion_index_->array()[num_entries - 1];
-  ICING_RETURN_IF_ERROR(VerifyDeletionIndexEntry(last_entry));
-
-  // 3. Append DeletionIndexEntries for any DeletionEvents after the last
-  // DeletionIndexEntry.
-  PortableFileBackedProtoLog<DeletionEvent>::Iterator iterator =
-      deletion_log_->GetIterator(last_entry.offset());
-  // Positions the iterator at the last DeletionEvent with a DeletionIndexEntry.
-  ICING_RETURN_IF_ERROR(iterator.Advance());
-  return AppendDeletionIndexEntries(&iterator);
+  // 2. Verify the last DeletionIndexEntry, regardless of whether we truncated
+  // any entries, and append DeletionIndexEntries for any DeletionEvents after
+  // it.
+  return AppendMissingDeletionIndexEntries();
 }
 
 libtextclassifier3::StatusOr<int32_t>
@@ -326,6 +341,35 @@ libtextclassifier3::Status DeletionStore::RegenerateDeletionIndex() {
   PortableFileBackedProtoLog<DeletionEvent>::Iterator iterator =
       deletion_log_->GetIterator();
   return AppendDeletionIndexEntries(&iterator);
+}
+
+libtextclassifier3::Status DeletionStore::AppendMissingDeletionIndexEntries() {
+  int32_t num_entries = deletion_index_->num_elements();
+  if (num_entries == 0) {
+    PortableFileBackedProtoLog<DeletionEvent>::Iterator iterator =
+        deletion_log_->GetIterator();
+    return AppendDeletionIndexEntries(&iterator);
+  }
+  // Copy the last DeletionIndexEntry, since appending may remap the
+  // DeletionIndex.
+  const DeletionIndexEntry last_entry =
+      deletion_index_->array()[num_entries - 1];
+  ICING_RETURN_IF_ERROR(VerifyDeletionIndexEntry(last_entry));
+  PortableFileBackedProtoLog<DeletionEvent>::Iterator iterator =
+      deletion_log_->GetIterator(last_entry.offset());
+  // Positions the iterator at the last DeletionEvent with a DeletionIndexEntry.
+  ICING_RETURN_IF_ERROR(iterator.Advance());
+  return AppendDeletionIndexEntries(&iterator);
+}
+
+libtextclassifier3::Status
+DeletionStore::AppendMissingDeletionIndexEntriesIfNeeded() {
+  if (!deletion_index_missing_trailing_entries_) {
+    return libtextclassifier3::Status::OK;
+  }
+  ICING_RETURN_IF_ERROR(AppendMissingDeletionIndexEntries());
+  deletion_index_missing_trailing_entries_ = false;
+  return libtextclassifier3::Status::OK;
 }
 
 libtextclassifier3::Status DeletionStore::AppendDeletionIndexEntries(
@@ -421,12 +465,17 @@ libtextclassifier3::Status DeletionStore::WriteInfo(
 libtextclassifier3::Status DeletionStore::PersistToDisk() {
   ICING_RETURN_IF_ERROR(CheckInitialized());
   ICING_RETURN_IF_ERROR(deletion_log_->PersistToDisk());
+  ICING_RETURN_IF_ERROR(AppendMissingDeletionIndexEntriesIfNeeded());
   return deletion_index_->PersistToDisk();
 }
 
 libtextclassifier3::Status DeletionStore::Put(
     const DeletionEvent& deletion_event) {
   ICING_RETURN_IF_ERROR(CheckInitialized());
+  // If a previous Put failed to append its DeletionIndexEntry, appending this
+  // DeletionEvent's DeletionIndexEntry after it would leave a gap in the
+  // DeletionIndex, so append the missing DeletionIndexEntries first.
+  ICING_RETURN_IF_ERROR(AppendMissingDeletionIndexEntriesIfNeeded());
   if (deletion_index_->num_elements() > 0) {
     const DeletionIndexEntry& last_entry =
         deletion_index_->array()[deletion_index_->num_elements() - 1];
@@ -451,10 +500,22 @@ libtextclassifier3::Status DeletionStore::Put(
                deletion_event.deletion_timestamp_ms()));
   ICING_ASSIGN_OR_RETURN(int64_t offset,
                          deletion_log_->WriteProto(deletion_event));
-  // If this fails, the DeletionIndex will be missing this DeletionEvent's
-  // DeletionIndexEntry until it is repaired on the next Initialize.
-  return deletion_index_->Append(
-      CreateDeletionIndexEntry(deletion_event, offset));
+  libtextclassifier3::Status append_status =
+      deletion_index_->Append(CreateDeletionIndexEntry(deletion_event, offset));
+  if (append_status.ok()) {
+    return libtextclassifier3::Status::OK;
+  }
+  // The DeletionEvent is in the DeletionLog, but its DeletionIndexEntry isn't
+  // in the DeletionIndex. A failed Append leaves the existing
+  // DeletionIndexEntries intact, so only this one is missing. Mark the
+  // DeletionIndex as missing trailing DeletionIndexEntries, so that the next
+  // Put, PersistToDisk or Optimize appends it from the DeletionLog before using
+  // the DeletionIndex.
+  ICING_LOG(WARNING) << append_status.error_message()
+                     << "\nFailed to append DeletionIndexEntry, will append it "
+                        "from the DeletionLog later.";
+  deletion_index_missing_trailing_entries_ = true;
+  return append_status;
 }
 
 libtextclassifier3::StatusOr<int64_t> DeletionStore::GetMaxDeletionTimestampMs()
@@ -519,65 +580,135 @@ DeletionStore::GetDocumentChanges(
   return result;
 }
 
+libtextclassifier3::StatusOr<std::optional<int64_t>>
+DeletionStore::FindLastDeletionTimestampMs(
+    int64_t min_timestamp_ms, int64_t max_timestamp_ms,
+    const std::unordered_set<std::string>& schemas) const {
+  std::optional<int64_t> last_deletion_timestamp_ms;
+  // The first matching DeletionEvent in reverse order is the last one put,
+  // which has the largest deletion timestamp given Put's ordering requirement.
+  ICING_RETURN_IF_ERROR(VisitDeletionEvents(
+      min_timestamp_ms, max_timestamp_ms, schemas, /*reverse=*/true,
+      [&](DeletionEvent&& deletion_event) {
+        last_deletion_timestamp_ms = deletion_event.deletion_timestamp_ms();
+        return false;
+      }));
+  return last_deletion_timestamp_ms;
+}
+
 libtextclassifier3::StatusOr<std::vector<DeletionEvent>>
 DeletionStore::InternalGet(int64_t timestamp_ms,
                            const std::unordered_set<std::string>& schemas,
                            int64_t max_events) const {
+  std::vector<DeletionEvent> deletion_events;
+  if (max_events <= 0) {
+    ICING_RETURN_IF_ERROR(CheckReadable());
+    return deletion_events;
+  }
+  // Collects up to max_events DeletionEvents, oldest first. Deliberately
+  // doesn't filter on last_update_timestamp_ms, which can be after timestamp_ms
+  // for documents that existed at timestamp_ms (e.g. re-put with the same uri,
+  // or backfilled): missing a deletion is worse than reporting one the caller
+  // never saw.
+  ICING_RETURN_IF_ERROR(VisitDeletionEvents(
+      timestamp_ms, /*max_timestamp_ms=*/std::numeric_limits<int64_t>::max(),
+      schemas, /*reverse=*/false, [&](DeletionEvent&& deletion_event) {
+        deletion_events.push_back(std::move(deletion_event));
+        return static_cast<int64_t>(deletion_events.size()) < max_events;
+      }));
+  return deletion_events;
+}
+
+libtextclassifier3::Status DeletionStore::CheckReadable() const {
   ICING_RETURN_IF_ERROR(CheckInitialized());
-  int32_t timestamp_m = static_cast<int32_t>(timestamp_ms / kMillisPerMinute);
+  if (deletion_index_missing_trailing_entries_) {
+    // Reads can't append to the DeletionIndex, so fail rather than return
+    // results that may be missing deletions.
+    return absl_ports::FailedPreconditionError(
+        "DeletionIndex is missing DeletionIndexEntries after a failed write. "
+        "They are appended on the next Put, PersistToDisk or Optimize.");
+  }
+  return libtextclassifier3::Status::OK;
+}
+
+libtextclassifier3::Status DeletionStore::VisitDeletionEvents(
+    int64_t min_timestamp_ms, int64_t max_timestamp_ms,
+    const std::unordered_set<std::string>& schemas, bool reverse,
+    const std::function<bool(DeletionEvent&&)>& visit) const {
+  ICING_RETURN_IF_ERROR(CheckReadable());
+  if (max_timestamp_ms <= min_timestamp_ms) {
+    return libtextclassifier3::Status::OK;
+  }
+  // Not narrowed to int32_t, since min_timestamp_ms may be INT64_MAX.
+  int64_t min_timestamp_m = min_timestamp_ms / kMillisPerMinute;
+  // Not narrowed to int32_t, since max_timestamp_ms may be INT64_MAX.
+  int64_t max_timestamp_m = max_timestamp_ms / kMillisPerMinute;
   std::unordered_set<uint32_t> schema_fps;
   for (const std::string& schema : schemas) {
     schema_fps.insert(tc3farmhash::Fingerprint32(schema));
   }
 
+  // All DeletionIndexEntries, sorted by deletion_timestamp_m (the deletion
+  // timestamp in whole minutes, rounded down), since DeletionEvents are put in
+  // deletion timestamp order.
   const DeletionIndexEntry* entries_begin = deletion_index_->array();
   const DeletionIndexEntry* entries_end =
       entries_begin + deletion_index_->num_elements();
-  // DeletionIndexEntries are sorted by deletion timestamp. Any entry with
-  // deletion_timestamp_m < timestamp_m was deleted before timestamp_m, so
-  // start from the first entry with deletion_timestamp_m >= timestamp_m.
-  const DeletionIndexEntry* entry = std::lower_bound(
-      entries_begin, entries_end, timestamp_m,
-      [](const DeletionIndexEntry& index_entry, int32_t target_m) {
+
+  // The DeletionIndexEntries that may match are [range_begin, range_end). The
+  // range is found by binary search on deletion_timestamp_m, so it is only
+  // accurate to the minute: entries in the same minute as min_timestamp_ms or
+  // max_timestamp_ms may be just outside the range in milliseconds, and are
+  // filtered out below using the DeletionEvent itself.
+  //
+  // Lower bound of the DeletionIndexEntries to search for min_timestamp_m.
+  const DeletionIndexEntry* range_begin = std::lower_bound(
+      entries_begin, entries_end, min_timestamp_m,
+      [](const DeletionIndexEntry& index_entry, int64_t target_m) {
         return index_entry.deletion_timestamp_m() < target_m;
       });
+  // Upper bound (exclusive) of the DeletionIndexEntries to search for
+  // max_timestamp_m.
+  const DeletionIndexEntry* range_end = std::upper_bound(
+      range_begin, entries_end, max_timestamp_m,
+      [](int64_t target_m, const DeletionIndexEntry& index_entry) {
+        return target_m < index_entry.deletion_timestamp_m();
+      });
 
-  std::vector<DeletionEvent> deletion_events;
-  for (; entry != entries_end &&
-         static_cast<int64_t>(deletion_events.size()) < max_events;
-       ++entry) {
+  for (ptrdiff_t i = 0; i < range_end - range_begin; ++i) {
+    // If true, iterate backwards from the end of the range.
+    const DeletionIndexEntry& entry =
+        reverse ? *(range_end - 1 - i) : *(range_begin + i);
     // Pre-filter by schema using the DeletionIndexEntry to avoid reading
     // DeletionEvents from the DeletionLog.
-    //
-    // Deliberately don't filter on last_update_timestamp_ms. A document updated
-    // after timestamp_ms may still have existed at timestamp_ms (e.g. re-put
-    // with the same uri), the same timestamp_ms may be retried, and
-    // last_update_timestamp_ms may be backfilled for old documents, so
-    // excluding those deletions could make callers miss them. Reporting a
-    // deletion the caller never saw is harmless.
     if (!schema_fps.empty() &&
-        schema_fps.find(entry->schema_fp()) == schema_fps.end()) {
+        schema_fps.find(entry.schema_fp()) == schema_fps.end()) {
       continue;
     }
 
     // DeletionIndexEntries have lossy timestamps and schema fingerprints, so
     // check the DeletionEvent itself.
     ICING_ASSIGN_OR_RETURN(DeletionEvent deletion_event,
-                           deletion_log_->ReadProto(entry->offset()));
-    if (deletion_event.deletion_timestamp_ms() <= timestamp_ms) {
+                           deletion_log_->ReadProto(entry.offset()));
+    int64_t deletion_timestamp_ms = deletion_event.deletion_timestamp_ms();
+    if (deletion_timestamp_ms <= min_timestamp_ms ||
+        deletion_timestamp_ms > max_timestamp_ms) {
       continue;
     }
     if (!schemas.empty() &&
         schemas.find(deletion_event.schema()) == schemas.end()) {
       continue;
     }
-    deletion_events.push_back(std::move(deletion_event));
+    if (!visit(std::move(deletion_event))) {
+      break;
+    }
   }
-  return deletion_events;
+  return libtextclassifier3::Status::OK;
 }
 
 libtextclassifier3::Status DeletionStore::Optimize(int64_t timestamp_ms) {
   ICING_RETURN_IF_ERROR(CheckInitialized());
+  ICING_RETURN_IF_ERROR(AppendMissingDeletionIndexEntriesIfNeeded());
   int32_t timestamp_m = static_cast<int32_t>(timestamp_ms / kMillisPerMinute);
   const DeletionIndexEntry* entries_begin = deletion_index_->array();
   const DeletionIndexEntry* entries_end =
@@ -760,7 +891,7 @@ DeletionStore::SwapInOptimizedFiles(const std::string& temp_dir) {
     ICING_LOG(WARNING) << "Failed to delete temporary directory: " << temp_dir;
   }
   // SwapFiles may leave its intermediate directory behind if it fails.
-  std::string swap_temp_dir = absl_ports::StrCat(temp_dir, ".tmp");
+  std::string swap_temp_dir = MakeSwapTempDirectoryName(temp_dir);
   if (!filesystem_->DeleteDirectoryRecursively(swap_temp_dir.c_str())) {
     ICING_LOG(WARNING) << "Failed to delete temporary directory: "
                        << swap_temp_dir;

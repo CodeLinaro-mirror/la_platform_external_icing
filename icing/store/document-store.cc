@@ -381,8 +381,10 @@ void DocumentStore::RestoreLastIssuedTimestamp() {
     }
   }
 
-  // Timestamps issued for deletions are only stored in the DeletionStore, which
-  // keeps the largest one even if its DeletionEvent was later purged or lost.
+  // Timestamps issued for deletions are also recorded in the document log
+  // header, but the header may not have been persisted since. The DeletionStore
+  // keeps the largest deletion timestamp even if its DeletionEvent was later
+  // purged or lost.
   if (deletion_store_ != nullptr) {
     libtextclassifier3::StatusOr<int64_t> max_deletion_timestamp_or =
         deletion_store_->GetMaxDeletionTimestampMs();
@@ -1510,7 +1512,8 @@ DocumentStore::InternalPut(const DocumentWrapper& document_wrapper,
     // so don't put a DeletionEvent.
     auto delete_status =
         InternalDelete(old_document_id, clock_.GetSystemTimeMilliseconds(),
-                       /*is_replacement=*/true);
+                       /*is_replacement=*/true,
+                       /*ignore_deletion_event_failure=*/false);
     if (delete_status.ok()) {
       // The old document had existed and was not previously deleted.
       put_result.old_document_id = old_document_id;
@@ -1885,7 +1888,8 @@ bool DocumentStore::IsDocumentAlive(std::string_view name_space,
 }
 
 libtextclassifier3::StatusOr<DocumentGroupInfo>
-DocumentStore::PurgeExpiredDocuments(int64_t current_time_ms) {
+DocumentStore::PurgeExpiredDocuments(int64_t current_time_ms,
+                                     bool ignore_deletion_event_failure) {
   DocumentGroupInfo deleted_doc_group_info;
   for (DocumentId document_id = 0; document_id < filter_cache_->num_elements();
        ++document_id) {
@@ -1900,7 +1904,8 @@ DocumentStore::PurgeExpiredDocuments(int64_t current_time_ms) {
             feature_flags_.expired_document_purge_threshold_ms() >=
         filter_data->expiration_timestamp_ms()) {
       // Expired but not deleted yet. Force delete it.
-      auto deleted_doc_metadata_or = ForceDelete(document_id);
+      auto deleted_doc_metadata_or =
+          ForceDelete(document_id, ignore_deletion_event_failure);
       if (!deleted_doc_metadata_or.ok()) {
         if (absl_ports::IsNotFound(deleted_doc_metadata_or.status())) {
           // This should not happen, but let's handle it here anyway.
@@ -1989,14 +1994,17 @@ libtextclassifier3::Status DocumentStore::Delete(
   return Delete(document_id_or.ValueOrDie(), current_time_ms);
 }
 
-libtextclassifier3::Status DocumentStore::Delete(DocumentId document_id,
-                                                 int64_t current_time_ms) {
+libtextclassifier3::Status DocumentStore::Delete(
+    DocumentId document_id, int64_t current_time_ms,
+    bool ignore_deletion_event_failure) {
   return InternalDelete(document_id, current_time_ms,
-                        /*is_replacement=*/false);
+                        /*is_replacement=*/false,
+                        ignore_deletion_event_failure);
 }
 
 libtextclassifier3::Status DocumentStore::InternalDelete(
-    DocumentId document_id, int64_t current_time_ms, bool is_replacement) {
+    DocumentId document_id, int64_t current_time_ms, bool is_replacement,
+    bool ignore_deletion_event_failure) {
   auto document_filter_data_optional =
       GetAliveDocumentFilterData(document_id, current_time_ms);
   if (!document_filter_data_optional) {
@@ -2032,18 +2040,23 @@ libtextclassifier3::Status DocumentStore::InternalDelete(
         CreateDeletionEvent(document_id, document_wrapper.document()));
   }
 
+  // Put the DeletionEvent before erasing the document, so that if the put
+  // fails, the document isn't deleted (unless ignore_deletion_event_failure is
+  // true). This also issues the deletion timestamp before EraseProto writes the
+  // document log header, so that the header persists it (see
+  // IssueTimestampMs()).
+  if (deletion_event.has_value()) {
+    ICING_RETURN_IF_ERROR(PutDeletionEvent(std::move(deletion_event).value(),
+                                           ignore_deletion_event_failure));
+  }
+
   // Erases document proto.
   ICING_RETURN_IF_ERROR(document_log_->EraseProto(document_log_offset));
-  ICING_RETURN_IF_ERROR(ClearDerivedData(document_id));
-
-  if (deletion_event.has_value()) {
-    return PutDeletionEvent(std::move(deletion_event).value());
-  }
-  return libtextclassifier3::Status::OK;
+  return ClearDerivedData(document_id);
 }
 
 libtextclassifier3::StatusOr<DocumentMetadata> DocumentStore::ForceDelete(
-    DocumentId document_id) {
+    DocumentId document_id, bool ignore_deletion_event_failure) {
   if (document_id < 0 || document_id >= document_id_mapper_->num_elements()) {
     return absl_ports::InvalidArgumentError(IcingStringUtil::StringPrintf(
         "Document id '%d' is invalid to force delete.", document_id));
@@ -2089,13 +2102,15 @@ libtextclassifier3::StatusOr<DocumentMetadata> DocumentStore::ForceDelete(
     }
   }
 
+  // Put the DeletionEvent before erasing the document. See InternalDelete().
+  if (deletion_event.has_value()) {
+    ICING_RETURN_IF_ERROR(PutDeletionEvent(std::move(deletion_event).value(),
+                                           ignore_deletion_event_failure));
+  }
+
   // Erases document proto.
   ICING_RETURN_IF_ERROR(document_log_->EraseProto(document_log_offset));
   ICING_RETURN_IF_ERROR(ClearDerivedData(document_id));
-
-  if (deletion_event.has_value()) {
-    ICING_RETURN_IF_ERROR(PutDeletionEvent(std::move(deletion_event).value()));
-  }
 
   return DocumentMetadata{
       .schema_type_name = document_wrapper.document().schema(),
@@ -2149,9 +2164,16 @@ libtextclassifier3::Status DocumentStore::AppendDeletionEvent(
 }
 
 libtextclassifier3::Status DocumentStore::PutDeletionEvent(
-    DeletionEvent deletion_event) {
+    DeletionEvent deletion_event, bool ignore_deletion_event_failure) {
   deletion_event.set_deletion_timestamp_ms(IssueTimestampMs());
-  return deletion_store_->Put(deletion_event);
+  libtextclassifier3::Status status = deletion_store_->Put(deletion_event);
+  if (!status.ok() && ignore_deletion_event_failure) {
+    ICING_LOG(ERROR) << "Failed to put the DeletionEvent, deleting the "
+                        "document without it: "
+                     << status.error_message();
+    return libtextclassifier3::Status::OK;
+  }
+  return status;
 }
 
 libtextclassifier3::Status DocumentStore::PutExpiredDocumentDeletionEvents(
@@ -2160,7 +2182,8 @@ libtextclassifier3::Status DocumentStore::PutExpiredDocumentDeletionEvents(
     return libtextclassifier3::Status::OK;
   }
   for (DeletionEvent& deletion_event : expired_document_deletion_events) {
-    ICING_RETURN_IF_ERROR(PutDeletionEvent(std::move(deletion_event)));
+    ICING_RETURN_IF_ERROR(PutDeletionEvent(
+        std::move(deletion_event), /*ignore_deletion_event_failure=*/false));
   }
   return libtextclassifier3::Status::OK;
 }

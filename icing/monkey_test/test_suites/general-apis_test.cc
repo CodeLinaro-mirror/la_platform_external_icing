@@ -47,7 +47,7 @@ void TestGeneralApis(uint32_t seed) {
       {&IcingMonkeyTestRunner::DoDeleteBySchemaType, 40},
       {&IcingMonkeyTestRunner::DoDeleteByQuery, 20},
       {&IcingMonkeyTestRunner::DoMaintainAnnIndex, 5},
-      {&IcingMonkeyTestRunner::DoOptimize, 4},
+      {&IcingMonkeyTestRunner::DoOptimize, 20},
       {&IcingMonkeyTestRunner::DoUpdateSchema, 4},
       {&IcingMonkeyTestRunner::DoPersistToDisk, 4},
       {&IcingMonkeyTestRunner::DoGetDebugInfo, 3},

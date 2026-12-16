@@ -16,7 +16,9 @@
 #define ICING_STORE_DELETION_STORE_H_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -73,6 +75,16 @@ class DeletionStore {
       int32_t compression_level, uint32_t compression_threshold_bytes,
       int32_t compression_mem_level, bool enable_compression_mem_level = false);
 
+  // Deletes base_dir and any temporary directories left behind by a failed or
+  // interrupted Optimize, since they may also hold DeletionEvents. Missing
+  // directories are skipped.
+  //
+  // Returns:
+  //   OK on success.
+  //   INTERNAL on I/O error.
+  static libtextclassifier3::Status Discard(const Filesystem& filesystem,
+                                            const std::string& base_dir);
+
   // Not copyable.
   DeletionStore(const DeletionStore&) = delete;
   DeletionStore& operator=(const DeletionStore&) = delete;
@@ -81,21 +93,31 @@ class DeletionStore {
   // initialized.
   ~DeletionStore();
 
-  // Persists all data to disk.
+  // Persists all data to disk. If the DeletionIndex is missing trailing
+  // DeletionIndexEntries (see Put), they are appended first.
   //
   // Returns:
   //   OK on success.
   //   FAILED_PRECONDITION if the DeletionStore is not initialized, e.g. after
   //     a failed Optimize.
-  //   INTERNAL on I/O error.
+  //   INTERNAL on I/O error, including if the missing DeletionIndexEntries
+  //     couldn't be appended.
   libtextclassifier3::Status PersistToDisk();
 
   // Puts the DeletionEvent into the DeletionLog and appends its
   // DeletionIndexEntry to the DeletionIndex.
   //
-  // TODO(b/568469091) Handle and document the case where adding to DeletionLog
-  // succeeds but adding to DeletionIndex fails, but a subsequent Put call
-  // succeeds.
+  // If the DeletionEvent is written to the DeletionLog but appending its
+  // DeletionIndexEntry fails, Put returns the error, but the DeletionEvent is
+  // kept in the DeletionLog. The existing DeletionIndexEntries are left
+  // intact, and the DeletionIndex is marked as missing trailing
+  // DeletionIndexEntries, so that:
+  //   - Put, PersistToDisk and Optimize append them from the DeletionLog
+  //     before doing anything else, and fail if that fails. In particular,
+  //     Put never appends after a missing DeletionIndexEntry, so the
+  //     DeletionIndex never has a gap.
+  //   - Get and GetDocumentChanges return FAILED_PRECONDITION instead of
+  //     results that may be missing deletions.
   //
   // REQUIRES: deletion_event.deletion_timestamp_ms() is greater than or equal
   //   to that of every DeletionEvent previously put into the DeletionStore.
@@ -110,7 +132,10 @@ class DeletionStore {
   //     minute than that of the last DeletionEvent in the DeletionStore.
   //   FAILED_PRECONDITION if the DeletionStore is not initialized, e.g. after
   //     a failed Optimize.
-  //   INTERNAL on I/O error.
+  //   INTERNAL on I/O error, including if missing DeletionIndexEntries
+  //     couldn't be appended. If the DeletionEvent was already written to the
+  //     DeletionLog, it is kept there and returned by later calls to Get once
+  //     its DeletionIndexEntry is appended.
   libtextclassifier3::Status Put(const DeletionEvent& deletion_event);
 
   // Returns the largest deletion_timestamp_ms ever put into the DeletionStore,
@@ -143,7 +168,8 @@ class DeletionStore {
   // Returns:
   //   A vector of matching DeletionEvents on success.
   //   FAILED_PRECONDITION if the DeletionStore is not initialized, e.g. after
-  //     a failed Optimize.
+  //     a failed Optimize, or if the DeletionIndex is missing trailing
+  //     DeletionIndexEntries (see Put).
   //   INTERNAL on I/O error.
   libtextclassifier3::StatusOr<std::vector<DeletionEvent>> Get(
       int64_t timestamp_ms,
@@ -173,11 +199,37 @@ class DeletionStore {
   //   A DocumentChangeResult on success.
   //   INVALID_ARGUMENT if max_changes is negative.
   //   FAILED_PRECONDITION if the DeletionStore is not initialized, e.g. after
-  //     a failed Optimize.
+  //     a failed Optimize, or if the DeletionIndex is missing trailing
+  //     DeletionIndexEntries (see Put).
   //   INTERNAL on I/O error.
   libtextclassifier3::StatusOr<DocumentChangeResult> GetDocumentChanges(
       int64_t timestamp_ms, const std::unordered_set<std::string>& schemas,
       int max_changes) const;
+
+  // Returns the largest deletion_timestamp_ms among the DeletionEvents with
+  // min_timestamp_ms < deletion_timestamp_ms <= max_timestamp_ms, or nullopt if
+  // there are none. Used to find the newest deletion that is skipped when
+  // GetDocumentChanges is called with max_timestamp_ms instead of
+  // min_timestamp_ms.
+  //
+  // This returns the last matching DeletionEvent that was put, which has the
+  // largest deletion_timestamp_ms as long as Put's ordering requirement was
+  // met. If DeletionEvents were put out of order within the same minute
+  // (which Put doesn't detect), a smaller matching timestamp may be returned.
+  //
+  // If schemas is non-empty, only DeletionEvents whose schema is in schemas
+  // are considered.
+  //
+  // Returns:
+  //   The largest matching deletion timestamp, or nullopt, on success.
+  //   FAILED_PRECONDITION if the DeletionStore is not initialized, e.g. after
+  //     a failed Optimize, or if the DeletionIndex is missing trailing
+  //     DeletionIndexEntries.
+  //   INTERNAL on I/O error.
+  libtextclassifier3::StatusOr<std::optional<int64_t>>
+  FindLastDeletionTimestampMs(
+      int64_t min_timestamp_ms, int64_t max_timestamp_ms,
+      const std::unordered_set<std::string>& schemas) const;
 
   // Purges all DeletionEvents with deletion_timestamp_ms <= timestamp_ms, along
   // with their DeletionIndexEntries, and moves the cutoff (see
@@ -208,7 +260,8 @@ class DeletionStore {
   //   DATA_LOSS if the swap failed and the old files couldn't be restored, so
   //     the DeletionStore was re-initialized as empty and the deletion history
   //     may be incomplete.
-  //   INTERNAL on I/O error.
+  //   INTERNAL on I/O error, including if missing DeletionIndexEntries (see
+  //     Put) couldn't be appended.
   libtextclassifier3::Status Optimize(int64_t timestamp_ms);
 
   // Returns whether the DeletionStore is initialized. It is only uninitialized
@@ -345,6 +398,20 @@ class DeletionStore {
   libtextclassifier3::Status AppendDeletionIndexEntries(
       PortableFileBackedProtoLog<DeletionEvent>::Iterator* iterator);
 
+  // Appends DeletionIndexEntries for the DeletionEvents after the one pointed
+  // to by the last DeletionIndexEntry, or for all DeletionEvents if the
+  // DeletionIndex is empty. Verifies the last DeletionIndexEntry first.
+  //
+  // This only repairs DeletionIndexEntries missing from the end of the
+  // DeletionIndex, which is all that a failed Append can leave missing.
+  //
+  // Returns:
+  //   OK on success.
+  //   INTERNAL if the last DeletionIndexEntry doesn't match its DeletionEvent,
+  //     or on I/O error.
+  //   Any error from reading the last DeletionEvent from the DeletionLog.
+  libtextclassifier3::Status AppendMissingDeletionIndexEntries();
+
   // Resets the unique_ptr to the DeletionIndex, deletes the underlying file,
   // and re-creates a new, empty instance of the DeletionIndex.
   //
@@ -359,16 +426,48 @@ class DeletionStore {
   //     deletion_log_ or deletion_index_ null.
   libtextclassifier3::Status CheckInitialized() const;
 
+  // Calls AppendMissingDeletionIndexEntries() if
+  // deletion_index_missing_trailing_entries_ is true, and clears it on
+  // success.
+  //
+  // Returns:
+  //   OK if no DeletionIndexEntries were missing or they were all appended.
+  //   Any error from AppendMissingDeletionIndexEntries().
+  libtextclassifier3::Status AppendMissingDeletionIndexEntriesIfNeeded();
+
   // Implementation of Get. Returns up to max_events DeletionEvents that match
   // timestamp_ms and schemas as described in Get, in the order they were put.
   //
   // Returns:
   //   A vector of matching DeletionEvents on success.
-  //   FAILED_PRECONDITION if the DeletionStore is not initialized.
+  //   FAILED_PRECONDITION if the DeletionStore is not initialized, or if the
+  //     DeletionIndex is missing trailing DeletionIndexEntries.
   //   INTERNAL on I/O error.
   libtextclassifier3::StatusOr<std::vector<DeletionEvent>> InternalGet(
       int64_t timestamp_ms, const std::unordered_set<std::string>& schemas,
       int64_t max_events) const;
+
+  // Returns:
+  //   OK if the DeletionStore is initialized and the DeletionIndex isn't
+  //     missing trailing DeletionIndexEntries, so it can be read.
+  //   FAILED_PRECONDITION otherwise.
+  libtextclassifier3::Status CheckReadable() const;
+
+  // Calls visit on each DeletionEvent with
+  // min_timestamp_ms < deletion_timestamp_ms <= max_timestamp_ms whose
+  // schema is in schemas (or any schema if schemas is empty), in the order
+  // they were put, or in reverse order if reverse is true. Stops early when
+  // visit returns false.
+  //
+  // Returns:
+  //   OK on success, including when visit stops early.
+  //   FAILED_PRECONDITION if the DeletionStore is not initialized, or if the
+  //     DeletionIndex is missing trailing DeletionIndexEntries.
+  //   INTERNAL on I/O error.
+  libtextclassifier3::Status VisitDeletionEvents(
+      int64_t min_timestamp_ms, int64_t max_timestamp_ms,
+      const std::unordered_set<std::string>& schemas, bool reverse,
+      const std::function<bool(DeletionEvent&&)>& visit) const;
 
   // Where the DeletionStore files ended up after SwapInOptimizedFiles().
   enum class SwapOutcome {
@@ -432,6 +531,15 @@ class DeletionStore {
   // return FAILED_PRECONDITION and the destructor skips persisting to disk if
   // this is false, e.g. if a failed Optimize couldn't re-initialize.
   bool initialized_ = false;
+
+  // Whether the DeletionIndex may be missing DeletionIndexEntries for the last
+  // DeletionEvents in the DeletionLog, because appending them failed. Every
+  // DeletionIndexEntry it has is still valid. While this is true, the
+  // DeletionIndex must not be searched or appended to until the missing
+  // DeletionIndexEntries are appended. If initialized_ is true and this is
+  // false, deletion_index_ has exactly one DeletionIndexEntry per
+  // DeletionEvent.
+  bool deletion_index_missing_trailing_entries_ = false;
 
   // The ground truth log of DeletionEvents.
   std::unique_ptr<PortableFileBackedProtoLog<DeletionEvent>> deletion_log_;

@@ -522,6 +522,74 @@ TEST_F(IcingSearchEngineChangeNotificationTest, DeletionsPersistAcrossReopen) {
 }
 
 TEST_F(IcingSearchEngineChangeNotificationTest,
+       DeletionDirectoryIsKeptWhenOfflineObserversEnabled) {
+  const std::string deletion_dir = GetTestBaseDir() + "/deletion_dir";
+  Filesystem filesystem;
+  {
+    std::unique_ptr<IcingSearchEngine> icing =
+        CreateIcing(GetDefaultIcingOptions());
+    ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+    ASSERT_THAT(icing->SetSchema(CreateSchema()).status(), ProtoIsOk());
+    ASSERT_THAT(PutAt(icing.get(), "ns", "uri", "Email", 10).status(),
+                ProtoIsOk());
+    ASSERT_THAT(DeleteAt(icing.get(), "ns", "uri", 20).status(), ProtoIsOk());
+  }
+  ASSERT_TRUE(filesystem.DirectoryExists(deletion_dir.c_str()));
+
+  std::unique_ptr<IcingSearchEngine> icing =
+      CreateIcing(GetDefaultIcingOptions());
+  ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+
+  EXPECT_TRUE(filesystem.DirectoryExists(deletion_dir.c_str()));
+  EXPECT_THAT(icing->GetDocumentChanges(/*schemas=*/{}, MakePageToken(10)),
+              EqualsProto(CreateExpectedResponse(
+                  {CreateChangeSet("ns", "Email", {{"uri", 20}})},
+                  /*last_sync_timestamp_ms=*/20)));
+}
+
+TEST_F(IcingSearchEngineChangeNotificationTest,
+       DeletionDirectoryIsDeletedWhenOfflineObserversDisabled) {
+  const std::string deletion_dir = GetTestBaseDir() + "/deletion_dir";
+  Filesystem filesystem;
+  {
+    std::unique_ptr<IcingSearchEngine> icing =
+        CreateIcing(GetDefaultIcingOptions());
+    ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+    ASSERT_THAT(icing->SetSchema(CreateSchema()).status(), ProtoIsOk());
+    ASSERT_THAT(PutAt(icing.get(), "ns", "uri", "Email", 10).status(),
+                ProtoIsOk());
+    ASSERT_THAT(DeleteAt(icing.get(), "ns", "uri", 20).status(), ProtoIsOk());
+  }
+  ASSERT_TRUE(filesystem.DirectoryExists(deletion_dir.c_str()));
+  // Simulate a temporary directory left behind by an interrupted Optimize,
+  // which may also hold DeletionEvents.
+  const std::string optimize_temp_dir = deletion_dir + "_optimize_tmp";
+  ASSERT_TRUE(filesystem.CreateDirectoryRecursively(optimize_temp_dir.c_str()));
+
+  // Reopening with offline observers disabled deletes the stale deletion
+  // directory and the temporary directory.
+  {
+    IcingSearchEngineOptions options = GetDefaultIcingOptions();
+    options.set_enable_offline_observers(false);
+    std::unique_ptr<IcingSearchEngine> icing = CreateIcing(options);
+    ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+    EXPECT_FALSE(filesystem.DirectoryExists(deletion_dir.c_str()));
+    EXPECT_FALSE(filesystem.DirectoryExists(optimize_temp_dir.c_str()));
+  }
+
+  // Re-enabling offline observers starts with an empty DeletionStore, so the
+  // deletion from before offline observers were disabled isn't returned.
+  std::unique_ptr<IcingSearchEngine> icing =
+      CreateIcing(GetDefaultIcingOptions());
+  ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+  EXPECT_TRUE(filesystem.DirectoryExists(deletion_dir.c_str()));
+  DocumentChangeResponseProto response =
+      icing->GetDocumentChanges(/*schemas=*/{}, MakePageToken(10));
+  ASSERT_THAT(response.status(), ProtoIsOk());
+  EXPECT_THAT(response.document_change_sets(), IsEmpty());
+}
+
+TEST_F(IcingSearchEngineChangeNotificationTest,
        ExpiredDocumentIsReturnedAsDeletedOncePurgedByOptimize) {
   std::unique_ptr<IcingSearchEngine> icing =
       CreateIcing(GetDefaultIcingOptions());
@@ -689,6 +757,87 @@ TEST_F(IcingSearchEngineChangeNotificationTest,
   // The last change is the update to the last document.
   EXPECT_THAT(page_token.last_sync_timestamp_ms(),
               Eq(kSyncTimestampMs + 2 * kNumDocuments - 1));
+}
+
+TEST_F(IcingSearchEngineChangeNotificationTest,
+       DeletionCutoffIsUnsetWhenNoDeletionsAreMissing) {
+  std::unique_ptr<IcingSearchEngine> icing =
+      CreateIcing(GetDefaultIcingOptions());
+  ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+  ASSERT_THAT(icing->SetSchema(CreateSchema()).status(), ProtoIsOk());
+  ASSERT_THAT(PutAt(icing.get(), "ns", "uri", "Email", 10).status(),
+              ProtoIsOk());
+  ASSERT_THAT(DeleteAt(icing.get(), "ns", "uri", 20).status(), ProtoIsOk());
+
+  DocumentChangeResponseProto response =
+      icing->GetDocumentChanges(/*schemas=*/{}, MakePageToken(0));
+  ASSERT_THAT(response.status(), ProtoIsOk());
+  EXPECT_FALSE(response.has_deletion_cutoff_timestamp_ms());
+}
+
+TEST_F(IcingSearchEngineChangeNotificationTest,
+       OptimizeSetsDeletionCutoffAfterTimeToLive) {
+  // Must match kDeletionEventTimeToLiveMs in icing-search-engine.cc.
+  constexpr int64_t kTimeToLiveMs = int64_t{30} * 24 * 60 * 60 * 1000;
+  std::unique_ptr<IcingSearchEngine> icing =
+      CreateIcing(GetDefaultIcingOptions());
+  ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+  ASSERT_THAT(icing->SetSchema(CreateSchema()).status(), ProtoIsOk());
+  ASSERT_THAT(PutAt(icing.get(), "ns", "uri", "Email", 1000).status(),
+              ProtoIsOk());
+  ASSERT_THAT(DeleteAt(icing.get(), "ns", "uri", 2000).status(), ProtoIsOk());
+
+  // The deletion is purged once it is older than the time to live.
+  fake_clock_->SetSystemTimeMilliseconds(kTimeToLiveMs + 3000);
+  ASSERT_THAT(icing->Optimize().status(), ProtoIsOk());
+
+  // Callers that synced before the purge may have missed the deletion.
+  DocumentChangeResponseProto response =
+      icing->GetDocumentChanges(/*schemas=*/{}, MakePageToken(1000));
+  ASSERT_THAT(response.status(), ProtoIsOk());
+  EXPECT_THAT(response.document_change_sets(), IsEmpty());
+  EXPECT_THAT(response.deletion_cutoff_timestamp_ms(), Eq(3000));
+
+  // Callers that synced after the cutoff can't have missed any deletions.
+  response = icing->GetDocumentChanges(/*schemas=*/{}, MakePageToken(3000));
+  ASSERT_THAT(response.status(), ProtoIsOk());
+  EXPECT_FALSE(response.has_deletion_cutoff_timestamp_ms());
+}
+
+TEST_F(IcingSearchEngineChangeNotificationTest,
+       DiscardedDeletionStoreSetsDeletionCutoffToLastIssuedTimestamp) {
+  {
+    std::unique_ptr<IcingSearchEngine> icing =
+        CreateIcing(GetDefaultIcingOptions());
+    ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+    ASSERT_THAT(icing->SetSchema(CreateSchema()).status(), ProtoIsOk());
+    ASSERT_THAT(PutAt(icing.get(), "ns", "uri", "Email", 10).status(),
+                ProtoIsOk());
+    // The deletion is the last issued timestamp.
+    ASSERT_THAT(DeleteAt(icing.get(), "ns", "uri", 20).status(), ProtoIsOk());
+  }
+  // Lose every DeletionEvent. The document log header still has the last
+  // issued timestamp, since it was persisted on shutdown.
+  // TODO(b/592717561): Also cover losing timestamps that weren't persisted.
+  Filesystem filesystem;
+  ASSERT_TRUE(filesystem.DeleteDirectoryRecursively(
+      (GetTestBaseDir() + "/deletion_dir").c_str()));
+
+  std::unique_ptr<IcingSearchEngine> icing =
+      CreateIcing(GetDefaultIcingOptions());
+  ASSERT_THAT(icing->Initialize().status(), ProtoIsOk());
+
+  // The lost deletion's timestamp is unknown, but it's at or before the last
+  // issued timestamp.
+  DocumentChangeResponseProto response =
+      icing->GetDocumentChanges(/*schemas=*/{}, MakePageToken(10));
+  ASSERT_THAT(response.status(), ProtoIsOk());
+  EXPECT_THAT(response.document_change_sets(), IsEmpty());
+  EXPECT_THAT(response.deletion_cutoff_timestamp_ms(), Eq(20));
+
+  response = icing->GetDocumentChanges(/*schemas=*/{}, MakePageToken(20));
+  ASSERT_THAT(response.status(), ProtoIsOk());
+  EXPECT_FALSE(response.has_deletion_cutoff_timestamp_ms());
 }
 
 }  // namespace
