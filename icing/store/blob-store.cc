@@ -22,6 +22,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -39,6 +40,7 @@
 #include "icing/proto/blob.pb.h"
 #include "icing/proto/document.pb.h"
 #include "icing/util/clock.h"
+#include "icing/util/crc32.h"
 #include "icing/util/encode-util.h"
 #include "icing/util/logging.h"
 #include "icing/util/sha256.h"
@@ -57,10 +59,6 @@ static constexpr int32_t kReadBufferSize = 8192;
 namespace {
 
 using ::icing::lib::status_util::TransformStatus;
-
-std::string MakeBlobInfoProtoLogFileName(const std::string& base_dir) {
-  return absl_ports::StrCat(base_dir, "/", kBlobInfoProtoLogFileName);
-}
 
 std::string MakeBlobFileDir(const std::string& base_dir) {
   return absl_ports::StrCat(base_dir, "/", kBlobFileDir);
@@ -138,6 +136,11 @@ BlobProto CreateBlobProtoFromFileDescriptor(int file_descriptor) {
                                             blob_handle.namespace_());
 }
 
+/* static */ std::string BlobStore::MakeBlobInfoProtoLogFileName(
+    const std::string& base_dir) {
+  return absl_ports::StrCat(base_dir, "/", kBlobInfoProtoLogFileName);
+}
+
 libtextclassifier3::StatusOr<BlobStore> BlobStore::Create(
     const Filesystem* filesystem, std::string base_dir, const Clock* clock,
     int64_t orphan_blob_time_to_live_ms, int32_t compression_level,
@@ -170,13 +173,16 @@ libtextclassifier3::StatusOr<BlobStore> BlobStore::Create(
   std::string blob_info_proto_file_name =
       MakeBlobInfoProtoLogFileName(base_dir);
 
+  bool enable_compression_mem_level =
+      feature_flags->enable_proto_log_compression_mem_level();
   ICING_ASSIGN_OR_RETURN(
       PortableFileBackedProtoLog<BlobInfoProto>::CreateResult log_create_result,
       PortableFileBackedProtoLog<BlobInfoProto>::Create(
           filesystem, blob_info_proto_file_name,
           PortableFileBackedProtoLog<BlobInfoProto>::Options(
               /*compress_in=*/true, constants::kMaxProtoSize, compression_level,
-              /*compression_threshold_bytes=*/0, compression_mem_level)));
+              /*compression_threshold_bytes=*/0, compression_mem_level,
+              enable_compression_mem_level)));
   // TODO(b/435513415): pass feature flags object down to BlobStore and use it.
   //   It is a remaining task to rollout new header format for proto log.
 
@@ -187,9 +193,9 @@ libtextclassifier3::StatusOr<BlobStore> BlobStore::Create(
 
   return BlobStore(
       filesystem, std::move(base_dir), clock, orphan_blob_time_to_live_ms,
-      compression_level, compression_mem_level, manage_blob_files,
-      std::move(log_create_result.proto_log), std::move(blob_handle_to_offset),
-      std::move(known_file_names));
+      compression_level, compression_mem_level, enable_compression_mem_level,
+      manage_blob_files, std::move(log_create_result.proto_log),
+      std::move(blob_handle_to_offset), std::move(known_file_names));
 }
 
 BlobProto BlobStore::OpenWrite(
@@ -313,8 +319,28 @@ BlobProto BlobStore::OpenRead(
   return CreateBlobProtoFromFileDescriptor(file_descriptor);
 }
 
+BlobProto BlobStore::GetBlobKey(
+    const PropertyProto::BlobHandleProto& blob_handle) const {
+  ICING_ASSIGN_OR_RETURN(BlobInfoProto blob_info, GetBlobInfo(blob_handle),
+                         CreateBlobProtoFromError(_));
+  if (!blob_info.is_committed()) {
+    return CreateBlobProtoFromError(
+        absl_ports::NotFoundError(absl_ports::StrCat(
+            "Cannot find the blob for handle: ", blob_handle.digest())));
+  }
+  BlobProto blob_proto;
+  blob_proto.mutable_status()->set_code(StatusProto::OK);
+  // A committed blob without a blob key is not an error. Leave blob_key unset
+  // so that callers can distinguish it via has_blob_key().
+  if (blob_info.has_blob_key()) {
+    *blob_proto.mutable_blob_key() = std::move(*blob_info.mutable_blob_key());
+  }
+  return blob_proto;
+}
+
 libtextclassifier3::Status BlobStore::CommitBlobMetadata(
-    const PropertyProto::BlobHandleProto& blob_handle) {
+    const PropertyProto::BlobHandleProto& blob_handle,
+    std::optional<BlobKeyProto> blob_key) {
   ICING_RETURN_IF_ERROR(ValidateBlobHandle(blob_handle));
 
   std::string blob_handle_str = BuildBlobHandleStr(blob_handle);
@@ -339,6 +365,9 @@ libtextclassifier3::Status BlobStore::CommitBlobMetadata(
   ICING_RETURN_IF_ERROR(blob_info_log_->EraseProto(pending_blob_info_offset));
   has_mutated_ = true;
   blob_info_proto.set_is_committed(true);
+  if (blob_key.has_value()) {
+    *blob_info_proto.mutable_blob_key() = std::move(*blob_key);
+  }
   auto blob_info_offset_or = blob_info_log_->WriteProto(blob_info_proto);
   if (!blob_info_offset_or.ok()) {
     ICING_LOG(ERROR) << blob_info_offset_or.status().error_message()
@@ -350,13 +379,23 @@ libtextclassifier3::Status BlobStore::CommitBlobMetadata(
 }
 
 BlobProto BlobStore::CommitBlob(
-    const PropertyProto::BlobHandleProto& blob_handle) {
+    const PropertyProto::BlobHandleProto& blob_handle,
+    std::optional<BlobKeyProto> blob_key) {
+  // Validate the blob key before any state is changed, so that the blob stays
+  // uncommitted and can be committed again with a valid key.
+  if (blob_key.has_value() && blob_key->key().empty()) {
+    return CreateBlobProtoFromError(absl_ports::InvalidArgumentError(
+        absl_ports::StrCat("The blob key must not be empty for handle: ",
+                           blob_handle.digest())));
+  }
+
   BlobProto blob_proto;
   blob_proto.mutable_status()->set_code(StatusProto::OK);
 
   if (!manage_blob_files_) {
-    ICING_RETURN_EXPRESSION_IF_ERROR(CommitBlobMetadata(blob_handle),
-                                     CreateBlobProtoFromError(_))
+    ICING_RETURN_EXPRESSION_IF_ERROR(
+        CommitBlobMetadata(blob_handle, std::move(blob_key)),
+        CreateBlobProtoFromError(_))
     return blob_proto;
   }
 
@@ -414,8 +453,9 @@ BlobProto BlobStore::CommitBlob(
         "The blob content doesn't match to the digest."));
   }
   // Mark the blob as committed.
-  ICING_RETURN_EXPRESSION_IF_ERROR(CommitBlobMetadata(blob_handle),
-                                   CreateBlobProtoFromError(_));
+  ICING_RETURN_EXPRESSION_IF_ERROR(
+      CommitBlobMetadata(blob_handle, std::move(blob_key)),
+      CreateBlobProtoFromError(_));
   return blob_proto;
 }
 
@@ -568,7 +608,7 @@ libtextclassifier3::StatusOr<std::vector<std::string>> BlobStore::Optimize(
           PortableFileBackedProtoLog<BlobInfoProto>::Options(
               /*compress_in=*/true, constants::kMaxProtoSize,
               compression_level_, /*compression_threshold_bytes=*/0,
-              compression_mem_level_)));
+              compression_mem_level_, enable_compression_mem_level_)));
   // TODO(b/435513415): pass feature flags object down to BlobStore and use it.
   //   It is a remaining task to rollout new header format for proto log.
   blob_info_log_ = std::move(log_create_result.proto_log);
@@ -603,7 +643,7 @@ BlobStore::OptimizeBlobInfoInto(
           PortableFileBackedProtoLog<BlobInfoProto>::Options(
               /*compress_in=*/true, constants::kMaxProtoSize,
               compression_level_, /*compression_threshold_bytes=*/0,
-              compression_mem_level_)));
+              compression_mem_level_, enable_compression_mem_level_)));
   // TODO(b/435513415): pass feature flags object down to BlobStore and use it.
   //   It is a remaining task to rollout new header format for proto log.
   std::unique_ptr<PortableFileBackedProtoLog<BlobInfoProto>> new_blob_info_log =
@@ -693,6 +733,10 @@ BlobStore::GetStorageInfo() const {
   }
 
   return namespace_blob_storage_infos;
+}
+
+libtextclassifier3::StatusOr<Crc32> BlobStore::GetChecksum() const {
+  return blob_info_log_->GetChecksum();
 }
 
 }  // namespace lib

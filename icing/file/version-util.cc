@@ -433,6 +433,15 @@ derived_file_util::DerivedFilesRebuildInfo GetFeatureDerivedFilesRebuildInfo(
           /*needs_qualified_id_join_index_rebuild=*/false,
           /*needs_embedding_index_rebuild=*/false);
     }
+    case IcingSearchEngineFeatureInfoProto::FEATURE_PINYIN_TRANSLITERATION: {
+      return derived_file_util::DerivedFilesRebuildInfo(
+          /*needs_document_store_derived_files_rebuild=*/false,
+          /*needs_schema_store_derived_files_rebuild=*/false,
+          /*needs_term_index_rebuild=*/true,
+          /*needs_integer_index_rebuild=*/false,
+          /*needs_qualified_id_join_index_rebuild=*/false,
+          /*needs_embedding_index_rebuild=*/false);
+    }
     case IcingSearchEngineFeatureInfoProto::FEATURE_EMBEDDING_INDEX: {
       return derived_file_util::DerivedFilesRebuildInfo(
           /*needs_document_store_derived_files_rebuild=*/false,
@@ -502,6 +511,17 @@ derived_file_util::DerivedFilesRebuildInfo GetFeatureDerivedFilesRebuildInfo(
           /*needs_term_index_rebuild=*/false,
           /*needs_integer_index_rebuild=*/false,
           /*needs_qualified_id_join_index_rebuild=*/true,
+          /*needs_embedding_index_rebuild=*/false);
+    }
+    case IcingSearchEngineFeatureInfoProto::FEATURE_OFFLINE_OBSERVERS: {
+      // The offline observers feature requires the document id to uri mapper to
+      // be initialized, which is a document store derived file.
+      return derived_file_util::DerivedFilesRebuildInfo(
+          /*needs_document_store_derived_files_rebuild=*/true,
+          /*needs_schema_store_derived_files_rebuild=*/false,
+          /*needs_term_index_rebuild=*/false,
+          /*needs_integer_index_rebuild=*/false,
+          /*needs_qualified_id_join_index_rebuild=*/false,
           /*needs_embedding_index_rebuild=*/false);
     }
     case IcingSearchEngineFeatureInfoProto::UNKNOWN:
@@ -606,6 +626,17 @@ void AddEnabledFeatures(const IcingSearchEngineOptions& options,
     enabled_features->Add(
         GetFeatureInfoProto(IcingSearchEngineFeatureInfoProto::
                                 FEATURE_SCHEMA_DEFINITION_DEDUPLICATION));
+  }
+  // PinyinTransliteration feature
+  if (options.enable_pinyin_transliteration()) {
+    enabled_features->Add(GetFeatureInfoProto(
+        IcingSearchEngineFeatureInfoProto::FEATURE_PINYIN_TRANSLITERATION));
+  }
+
+  // OfflineObservers feature
+  if (options.enable_offline_observers()) {
+    enabled_features->Add(GetFeatureInfoProto(
+        IcingSearchEngineFeatureInfoProto::FEATURE_OFFLINE_OBSERVERS));
   }
 }
 

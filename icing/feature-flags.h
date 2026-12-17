@@ -36,7 +36,13 @@ class FeatureFlags {
                         bool schema_store_release_cached_proto_after_use,
                         bool remove_schema_store_move_assignment,
                         bool enable_fine_grained_index_rebuild,
-                        bool enable_read_during_ann_maintenance)
+                        bool enable_read_during_ann_maintenance,
+                        bool enable_quantization_scoring_optimization,
+                        bool enable_pinyin_transliteration,
+                        bool enable_term_index_flush_fix,
+                        bool enable_offline_observers,
+                        bool enable_handle_zero_filled_magic_recovery,
+                        bool enable_proto_log_compression_mem_level = false)
       : allow_circular_schema_definitions_(allow_circular_schema_definitions),
         enable_repeated_field_joins_(enable_repeated_field_joins),
         enable_embedding_backup_generation_(enable_embedding_backup_generation),
@@ -56,8 +62,16 @@ class FeatureFlags {
         remove_schema_store_move_assignment_(
             remove_schema_store_move_assignment),
         enable_fine_grained_index_rebuild_(enable_fine_grained_index_rebuild),
-        enable_read_during_ann_maintenance_(
-            enable_read_during_ann_maintenance) {}
+        enable_read_during_ann_maintenance_(enable_read_during_ann_maintenance),
+        enable_quantization_scoring_optimization_(
+            enable_quantization_scoring_optimization),
+        enable_pinyin_transliteration_(enable_pinyin_transliteration),
+        enable_term_index_flush_fix_(enable_term_index_flush_fix),
+        enable_offline_observers_(enable_offline_observers),
+        enable_handle_zero_filled_magic_recovery_(
+            enable_handle_zero_filled_magic_recovery),
+        enable_proto_log_compression_mem_level_(
+            enable_proto_log_compression_mem_level) {}
 
   bool allow_circular_schema_definitions() const {
     return allow_circular_schema_definitions_;
@@ -113,6 +127,28 @@ class FeatureFlags {
 
   bool enable_read_during_ann_maintenance() const {
     return enable_read_during_ann_maintenance_;
+  }
+
+  bool enable_quantization_scoring_optimization() const {
+    return enable_quantization_scoring_optimization_;
+  }
+
+  bool enable_pinyin_transliteration() const {
+    return enable_pinyin_transliteration_;
+  }
+
+  bool enable_term_index_flush_fix() const {
+    return enable_term_index_flush_fix_;
+  }
+
+  bool enable_offline_observers() const { return enable_offline_observers_; }
+
+  bool enable_handle_zero_filled_magic_recovery() const {
+    return enable_handle_zero_filled_magic_recovery_;
+  }
+
+  bool enable_proto_log_compression_mem_level() const {
+    return enable_proto_log_compression_mem_level_;
   }
 
  private:
@@ -189,6 +225,29 @@ class FeatureFlags {
   // Whether to unblock read requests during ANN index maintenance (k-means
   // calculation).
   bool enable_read_during_ann_maintenance_ = false;
+  // Whether to use the optimized scoring path when scoring against quantized
+  // document embeddings, instead of dequantizing per element during scoring.
+  bool enable_quantization_scoring_optimization_ = false;
+
+  // Whether to transliterate Hanzi characters to Pinyin during document
+  // indexing.
+  bool enable_pinyin_transliteration_ = false;
+
+  // Whether to enable the fix for the term index flush bug.
+  bool enable_term_index_flush_fix_ = false;
+
+  // Whether to enable offline observers.
+  bool enable_offline_observers_ = false;
+
+  // Whether to truncate the document log and continue with recovery when
+  // reading an entry with zeroed-out metadata/magic during document store
+  // recovery.
+  bool enable_handle_zero_filled_magic_recovery_ = false;
+
+  // Whether to enable low-memory zlib compression (compression_mem_level,
+  // windowBits=14, and stored-frame bypass for uncompressed writes) in
+  // PortableFileBackedProtoLog.
+  bool enable_proto_log_compression_mem_level_ = false;
 };
 
 class FeatureFlagsBuilder {
@@ -291,6 +350,46 @@ class FeatureFlagsBuilder {
       bool enable_read_during_ann_maintenance) {
     feature_flags_.enable_read_during_ann_maintenance_ =
         enable_read_during_ann_maintenance;
+    return *this;
+  }
+
+  FeatureFlagsBuilder& set_enable_quantization_scoring_optimization(
+      bool enable_quantization_scoring_optimization) {
+    feature_flags_.enable_quantization_scoring_optimization_ =
+        enable_quantization_scoring_optimization;
+    return *this;
+  }
+
+  FeatureFlagsBuilder& set_enable_pinyin_transliteration(
+      bool enable_pinyin_transliteration) {
+    feature_flags_.enable_pinyin_transliteration_ =
+        enable_pinyin_transliteration;
+    return *this;
+  }
+
+  FeatureFlagsBuilder& set_enable_term_index_flush_fix(
+      bool enable_term_index_flush_fix) {
+    feature_flags_.enable_term_index_flush_fix_ = enable_term_index_flush_fix;
+    return *this;
+  }
+
+  FeatureFlagsBuilder& set_enable_offline_observers(
+      bool enable_offline_observers) {
+    feature_flags_.enable_offline_observers_ = enable_offline_observers;
+    return *this;
+  }
+
+  FeatureFlagsBuilder& set_enable_handle_zero_filled_magic_recovery(
+      bool enable_handle_zero_filled_magic_recovery) {
+    feature_flags_.enable_handle_zero_filled_magic_recovery_ =
+        enable_handle_zero_filled_magic_recovery;
+    return *this;
+  }
+
+  FeatureFlagsBuilder& set_enable_proto_log_compression_mem_level(
+      bool enable_proto_log_compression_mem_level) {
+    feature_flags_.enable_proto_log_compression_mem_level_ =
+        enable_proto_log_compression_mem_level;
     return *this;
   }
 

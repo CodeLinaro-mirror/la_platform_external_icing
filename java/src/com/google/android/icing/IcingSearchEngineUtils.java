@@ -25,6 +25,7 @@ import com.google.android.icing.proto.DeleteByNamespaceResultProto;
 import com.google.android.icing.proto.DeleteByQueryResultProto;
 import com.google.android.icing.proto.DeleteBySchemaTypeResultProto;
 import com.google.android.icing.proto.DeleteResultProto;
+import com.google.android.icing.proto.DocumentChangeResponseProto;
 import com.google.android.icing.proto.GetAllNamespacesResultProto;
 import com.google.android.icing.proto.GetOptimizeInfoResultProto;
 import com.google.android.icing.proto.GetResultProto;
@@ -33,6 +34,7 @@ import com.google.android.icing.proto.GetSchemaTypeResultProto;
 import com.google.android.icing.proto.HandleExpiredDocumentsResultProto;
 import com.google.android.icing.proto.InitializeResultProto;
 import com.google.android.icing.proto.MaintainAnnIndexResultProto;
+import com.google.android.icing.proto.OptimizePrepareResultProto;
 import com.google.android.icing.proto.OptimizeResultProto;
 import com.google.android.icing.proto.PersistToDiskResultProto;
 import com.google.android.icing.proto.PutResultProto;
@@ -207,6 +209,16 @@ public final class IcingSearchEngineUtils {
       builder.setResponseBytes(getAllNamespacesResultBytes.length);
     }
     return builder.build();
+  }
+
+  @NonNull
+  public static DocumentChangeResponseProto byteArrayToDocumentChangeResponseProto(
+      @Nullable byte[] documentChangeResponseBytes) {
+    return getResponseProtoBuilderFromRawData(
+            documentChangeResponseBytes,
+            DocumentChangeResponseProto.newBuilder(),
+            status -> DocumentChangeResponseProto.newBuilder().setStatus(status))
+        .build();
   }
 
   @NonNull
@@ -397,6 +409,20 @@ public final class IcingSearchEngineUtils {
             status -> OptimizeResultProto.newBuilder().setStatus(status));
     if (optimizeResultBytes != null) {
       builder.setResponseBytes(optimizeResultBytes.length);
+    }
+    return builder.build();
+  }
+
+  @NonNull
+  public static OptimizePrepareResultProto byteArrayToOptimizePrepareResultProto(
+      @Nullable byte[] optimizePrepareResultBytes) {
+    OptimizePrepareResultProto.Builder builder =
+        getResponseProtoBuilderFromRawData(
+            optimizePrepareResultBytes,
+            OptimizePrepareResultProto.newBuilder(),
+            status -> OptimizePrepareResultProto.newBuilder().setStatus(status));
+    if (optimizePrepareResultBytes != null) {
+      builder.setResponseBytes(optimizePrepareResultBytes.length);
     }
     return builder.build();
   }
