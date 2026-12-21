@@ -94,7 +94,6 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::IsFalse;
 using ::testing::IsTrue;
-using ::testing::Lt;
 using ::testing::Ne;
 using ::testing::Not;
 using ::testing::Optional;
@@ -4521,6 +4520,209 @@ TEST_P(DocumentStoreTest, DeletePutsDeletionEvent) {
   EXPECT_THAT(doc_store->last_issued_timestamp_ms(), Eq(5000));
 }
 
+TEST_P(DocumentStoreTest, DeleteDoesNotDeleteDocumentIfPutDeletionEventFails) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  fake_clock_.SetSystemTimeMilliseconds(1000);
+  DocumentProto document =
+      DocumentBuilder().SetKey("namespace", "1").SetSchema("email").Build();
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+
+  // Put a DeletionEvent in a later minute directly into the DeletionStore, so
+  // that the DeletionStore rejects the DeletionEvent of the deletion below.
+  DeletionEvent later_deletion_event = CreateExpectedDeletionEvent(
+      "namespace", "other", /*deletion_timestamp_ms=*/600000,
+      /*last_update_timestamp_ms=*/1);
+  ICING_ASSERT_OK(deletion_store->Put(later_deletion_event));
+
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  EXPECT_THAT(doc_store->Delete("namespace", "1",
+                                fake_clock_.GetSystemTimeMilliseconds()),
+              StatusIs(libtextclassifier3::StatusCode::INVALID_ARGUMENT));
+
+  EXPECT_THAT(doc_store->Get("namespace", "1"), IsOk());
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(later_deletion_event))));
+}
+
+TEST_P(DocumentStoreTest,
+       ForceDeleteDoesNotDeleteDocumentIfPutDeletionEventFails) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  fake_clock_.SetSystemTimeMilliseconds(1000);
+  DocumentProto document =
+      DocumentBuilder().SetKey("namespace", "1").SetSchema("email").Build();
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::PutResult put_result,
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+
+  // Put a DeletionEvent in a later minute directly into the DeletionStore, so
+  // that the DeletionStore rejects the DeletionEvent of the deletion below.
+  DeletionEvent later_deletion_event = CreateExpectedDeletionEvent(
+      "namespace", "other", /*deletion_timestamp_ms=*/600000,
+      /*last_update_timestamp_ms=*/1);
+  ICING_ASSERT_OK(deletion_store->Put(later_deletion_event));
+
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  EXPECT_THAT(doc_store->ForceDelete(put_result.new_document_id),
+              StatusIs(libtextclassifier3::StatusCode::INVALID_ARGUMENT));
+
+  EXPECT_THAT(doc_store->Get("namespace", "1"), IsOk());
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(later_deletion_event))));
+}
+
+TEST_P(DocumentStoreTest, DeleteIgnoringDeletionEventFailureDeletesDocument) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  fake_clock_.SetSystemTimeMilliseconds(1000);
+  DocumentProto document =
+      DocumentBuilder().SetKey("namespace", "1").SetSchema("email").Build();
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::PutResult put_result,
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+
+  // Put a DeletionEvent in a later minute directly into the DeletionStore, so
+  // that the DeletionStore rejects the DeletionEvent of the deletion below.
+  DeletionEvent later_deletion_event = CreateExpectedDeletionEvent(
+      "namespace", "other", /*deletion_timestamp_ms=*/600000,
+      /*last_update_timestamp_ms=*/1);
+  ICING_ASSERT_OK(deletion_store->Put(later_deletion_event));
+
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_EXPECT_OK(doc_store->Delete(put_result.new_document_id,
+                                    fake_clock_.GetSystemTimeMilliseconds(),
+                                    /*ignore_deletion_event_failure=*/true));
+
+  EXPECT_THAT(doc_store->Get("namespace", "1"),
+              StatusIs(libtextclassifier3::StatusCode::NOT_FOUND));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(later_deletion_event))));
+}
+
+TEST_P(DocumentStoreTest,
+       PurgeExpiredDocumentsIgnoringDeletionEventFailurePurgesDocument) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  fake_clock_.SetSystemTimeMilliseconds(1000);
+  DocumentProto document = DocumentBuilder()
+                               .SetKey("namespace", "1")
+                               .SetSchema("email")
+                               .SetCreationTimestampMs(1000)
+                               .SetTtlMs(1000)
+                               .Build();
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::PutResult put_result,
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+
+  // Put a DeletionEvent in a later minute directly into the DeletionStore, so
+  // that the DeletionStore rejects the DeletionEvent of the purge below.
+  DeletionEvent later_deletion_event = CreateExpectedDeletionEvent(
+      "namespace", "other", /*deletion_timestamp_ms=*/600000,
+      /*last_update_timestamp_ms=*/1);
+  ICING_ASSERT_OK(deletion_store->Put(later_deletion_event));
+
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentGroupInfo purged_group_info,
+      doc_store->PurgeExpiredDocuments(fake_clock_.GetSystemTimeMilliseconds(),
+                                       /*ignore_deletion_event_failure=*/true));
+
+  EXPECT_THAT(purged_group_info.GetTotalNumDocs(), Eq(1));
+  EXPECT_FALSE(
+      doc_store->GetNonDeletedDocumentFilterData(put_result.new_document_id));
+  EXPECT_THAT(deletion_store->Get(/*timestamp_ms=*/0, /*schemas=*/{}),
+              IsOkAndHolds(ElementsAre(EqualsProto(later_deletion_event))));
+}
+
+TEST_P(DocumentStoreTest, DeleteWritesDeletionTimestampToDocumentLogHeader) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  fake_clock_.SetSystemTimeMilliseconds(1000);
+  DocumentProto document =
+      DocumentBuilder().SetKey("namespace", "1").SetSchema("email").Build();
+  ICING_ASSERT_OK(
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK(doc_store->Delete("namespace", "1",
+                                    fake_clock_.GetSystemTimeMilliseconds()));
+
+  // Copy the files while the document store is still open, without persisting
+  // it, as if the process crashed right after the deletion. The deletion
+  // timestamp is issued before the document is erased, so erasing it writes
+  // the deletion timestamp to the document log header.
+  std::string crashed_dir = test_dir_ + "/crashed_document_store";
+  ASSERT_TRUE(filesystem_.CreateDirectoryRecursively(crashed_dir.c_str()));
+  ASSERT_TRUE(filesystem_.CopyDirectory(document_store_dir_.c_str(),
+                                        crashed_dir.c_str(),
+                                        /*recursive=*/true));
+  EXPECT_THAT(GetDocumentLogLastIssuedTimestamp(crashed_dir),
+              IsOkAndHolds(5000));
+}
+
+TEST_P(DocumentStoreTest,
+       ForceDeleteWritesDeletionTimestampToDocumentLogHeader) {
+  ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
+                             CreateDeletionStore());
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::CreateResult create_result,
+      CreateDocumentStoreWithDeletionStore(deletion_store.get()));
+  std::unique_ptr<DocumentStore> doc_store =
+      std::move(create_result.document_store);
+
+  fake_clock_.SetSystemTimeMilliseconds(1000);
+  DocumentProto document =
+      DocumentBuilder().SetKey("namespace", "1").SetSchema("email").Build();
+  ICING_ASSERT_OK_AND_ASSIGN(
+      DocumentStore::PutResult put_result,
+      doc_store->Put(CreateDocumentWrapper(document, /*num_string_tokens=*/1)));
+
+  fake_clock_.SetSystemTimeMilliseconds(5000);
+  ICING_ASSERT_OK(doc_store->ForceDelete(put_result.new_document_id));
+
+  // Copy the files while the document store is still open, without persisting
+  // it, as if the process crashed right after the deletion.
+  std::string crashed_dir = test_dir_ + "/crashed_document_store";
+  ASSERT_TRUE(filesystem_.CreateDirectoryRecursively(crashed_dir.c_str()));
+  ASSERT_TRUE(filesystem_.CopyDirectory(document_store_dir_.c_str(),
+                                        crashed_dir.c_str(),
+                                        /*recursive=*/true));
+  EXPECT_THAT(GetDocumentLogLastIssuedTimestamp(crashed_dir),
+              IsOkAndHolds(5000));
+}
+
 TEST_P(DocumentStoreTest, DeleteByNamespacePutsDeletionEventsInOrder) {
   ICING_ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeletionStore> deletion_store,
                              CreateDeletionStore());
@@ -4872,14 +5074,12 @@ TEST_P(DocumentStoreTest, LastIssuedTimestampIsRestoredFromDeletionStore) {
         "namespace", "1", fake_clock_.GetSystemTimeMilliseconds()));
   }
 
-  // The deletion timestamp (9000) is recorded in the document log header too.
-  // Roll the header back below it, e.g. as if it was written by an older
-  // version, so that the deletion timestamp can only be restored from the
-  // DeletionStore.
-  ICING_ASSERT_OK(SetDocumentLogLastIssuedTimestamp(
-      document_store_dir_, /*last_issued_timestamp_ms=*/1000));
+  // The deletion timestamp (9000) is also recorded in the document log header.
+  // Reset the header, e.g. as if it wasn't persisted before a crash, so that
+  // the deletion timestamp can only be restored from the DeletionStore.
   ASSERT_THAT(GetDocumentLogLastIssuedTimestamp(document_store_dir_),
-              IsOkAndHolds(Lt(9000)));
+              IsOkAndHolds(9000));
+  ICING_ASSERT_OK(SetDocumentLogLastIssuedTimestamp(document_store_dir_, 0));
 
   // The clock moved backwards, but the deletion timestamp is still restored.
   fake_clock_.SetSystemTimeMilliseconds(2000);

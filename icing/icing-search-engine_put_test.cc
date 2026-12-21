@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include <chrono>  // NOLINT
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>  // NOLINT
 #include <utility>
 
@@ -25,6 +27,7 @@
 #include "gtest/gtest.h"
 #include "icing/document-builder.h"
 #include "icing/file/filesystem.h"
+#include "icing/file/mock-filesystem.h"
 #include "icing/icing-search-engine.h"
 #include "icing/jni/jni-cache.h"
 #include "icing/legacy/index/icing-mock-filesystem.h"
@@ -62,11 +65,13 @@ namespace lib {
 namespace {
 
 using ::icing::lib::portable_equals_proto::EqualsProto;
+using ::testing::_;
 using ::testing::Eq;
 using ::testing::Ge;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Le;
+using ::testing::Matcher;
 using ::testing::SizeIs;
 
 constexpr std::string_view kIpsumText =
@@ -585,6 +590,72 @@ TEST_F(IcingSearchEnginePutTest, PutDocumentIndexFailureDeletion) {
   GetResultProto get_result =
       icing.Get("namespace", "uri1", GetResultSpecProto::default_instance());
   ASSERT_THAT(get_result.status(), ProtoStatusIs(StatusProto::NOT_FOUND));
+}
+
+TEST_F(IcingSearchEnginePutTest,
+       PutIndexFailureDeletionDoesNotResetIfPuttingDeletionEventFails) {
+  IcingSearchEngineOptions options = GetDefaultIcingOptions();
+  options.set_enable_offline_observers(true);
+  // Never truncate tokens, so that the token below is too large for the
+  // lexicon and fails to index.
+  options.set_max_token_length(std::numeric_limits<int32_t>::max());
+
+  // Fail appending to the DeletionLog while fail_deletion_log_writes is true,
+  // so that putting a DeletionEvent fails.
+  bool fail_deletion_log_writes = false;
+  int deletion_log_fd = -1;
+  auto mock_filesystem = std::make_unique<MockFilesystem>();
+  ON_CALL(*mock_filesystem, OpenForAppend)
+      .WillByDefault([this, &deletion_log_fd](const char* file_name) {
+        int fd = filesystem()->OpenForAppend(file_name);
+        if (std::string_view(file_name) ==
+            GetTestBaseDir() + "/deletion_dir/deletion_log") {
+          deletion_log_fd = fd;
+        }
+        return fd;
+      });
+  ON_CALL(*mock_filesystem, Write(Matcher<int>(_), _, _))
+      .WillByDefault([this, &fail_deletion_log_writes, &deletion_log_fd](
+                         int fd, const void* data, size_t data_size) {
+        if (fail_deletion_log_writes && fd == deletion_log_fd) {
+          return false;
+        }
+        return filesystem()->Write(fd, data, data_size);
+      });
+
+  TestIcingSearchEngine icing(options, std::move(mock_filesystem),
+                              std::make_unique<IcingFilesystem>(),
+                              std::make_unique<FakeClock>(), GetTestJniCache());
+  ASSERT_THAT(icing.Initialize().status(), ProtoIsOk());
+  ASSERT_THAT(icing.SetSchema(CreateMessageSchema()).status(), ProtoIsOk());
+  ASSERT_THAT(icing.Put(CreateMessageDocument("namespace", "alive")).status(),
+              ProtoIsOk());
+
+  // The document fails to index, so Put() deletes it again, and putting its
+  // DeletionEvent fails.
+  fail_deletion_log_writes = true;
+  DocumentProto unindexable_document =
+      DocumentBuilder()
+          .SetKey("namespace", "unindexable")
+          .SetSchema("Message")
+          .AddStringProperty("body",
+                             std::string(kMaxSupportedDocumentSize - 256, 'p'))
+          .Build();
+  EXPECT_THAT(icing.Put(unindexable_document).status(),
+              ProtoStatusIs(StatusProto::OUT_OF_SPACE));
+  fail_deletion_log_writes = false;
+
+  // The deletion only logs the failed put instead of wiping out all data, so
+  // the other document is still there.
+  EXPECT_THAT(
+      icing.Get("namespace", "alive", GetResultSpecProto::default_instance())
+          .status(),
+      ProtoIsOk());
+  EXPECT_THAT(icing
+                  .Get("namespace", "unindexable",
+                       GetResultSpecProto::default_instance())
+                  .status(),
+              ProtoStatusIs(StatusProto::NOT_FOUND));
 }
 
 TEST_F(IcingSearchEnginePutTest, PutAndGetDocumentWithBlobHandle) {
