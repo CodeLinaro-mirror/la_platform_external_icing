@@ -103,5 +103,9 @@ message DocumentChangeResponseProto {
   // If set, the caller may have missed deletions of documents it has seen, and
   // should resync, e.g. by looking up every document it knows about. If unset,
   // no deletions are missing.
+  //
+  // The same value may be returned on later requests, but its missing deletions
+  // only need to be handled once. Callers can remember the last value they
+  // handled and ignore it until a different one is returned.
   optional int64 deletion_cutoff_timestamp_ms = 5;
 }

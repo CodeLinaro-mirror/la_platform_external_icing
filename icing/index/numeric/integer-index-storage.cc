@@ -74,7 +74,8 @@ libtextclassifier3::StatusOr<PostingListIdentifier> FlushDataIntoPostingLists(
                                               posting_list_serializer));
 
   std::sort(it_start, it_end);
-  for (auto it = it_end - 1; it >= it_start; --it) {
+  for (auto it = std::make_reverse_iterator(it_end);
+       it != std::make_reverse_iterator(it_start); ++it) {
     ICING_RETURN_IF_ERROR(new_pl_accessor->PrependData(*it));
   }
 

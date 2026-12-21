@@ -72,7 +72,9 @@ namespace {
 
 using ::icing::lib::portable_equals_proto::EqualsProto;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::Le;
+using ::testing::Ne;
 using ::testing::Not;
 using ::testing::SizeIs;
 using ::testing::UnorderedElementsAreArray;
@@ -1171,12 +1173,9 @@ void IcingMonkeyTestRunner::DoGetNextPage() {
   SearchResultProto search_result = icing_->GetNextPage(icing_next_page_token);
   ASSERT_THAT(search_result.status(), ProtoIsOk());
   if (search_result.has_page_token_not_found()) {
-    // The page token was not found, so we are done getting results for this
-    // token.
+    // The page token was not found. Log it.
     ICING_LOG(INFO) << "Real Icing token: " << icing_next_page_token
                     << " was invalidated";
-    in_memory_token_to_icing_token_.erase(in_memory_next_page_token);
-    return;
   }
 
   ICING_LOG(INFO)
@@ -1188,9 +1187,33 @@ void IcingMonkeyTestRunner::DoGetNextPage() {
 
   CheckResults(search_result, expected_search_result, query_state);
 
-  // If there are no more results, then remove the next page token from the map.
-  if (search_result.next_page_token() == kInvalidNextPageToken) {
+  if (expected_search_result.next_page_token() == kInvalidNextPageToken) {
+    // There are 2 possibilities for the real Icing:
+    // - The real Icing token was already invalidated as well since there was no
+    //   more doc ids in the result state to retrieve.
+    // - The real Icing token was not invalidated yet since there were still
+    //   more doc ids in the result state, but these doc ids should be invalid
+    //   (already deleted or expired), so the next GetNextPage call will return
+    //   an empty page.
+    //
+    // Therefore, if there are no more results from in-memory Icing, then call
+    // the real Icing GetNextPage AGAIN to verify that it also returns no more
+    // results.
+    if (search_result.next_page_token() != kInvalidNextPageToken) {
+      SearchResultProto search_result2 =
+          icing_->GetNextPage(search_result.next_page_token());
+      ASSERT_THAT(search_result2.status(), ProtoIsOk());
+      ASSERT_THAT(search_result2.results(), IsEmpty());
+      ASSERT_THAT(search_result2.next_page_token(), Eq(kInvalidNextPageToken));
+    }
+
+    // Remove the in-memory token from the map, so we don't select it and try to
+    // get the next page for this token again in the next round of monkey test.
     in_memory_token_to_icing_token_.erase(in_memory_next_page_token);
+  } else {
+    // In-memory Icing still has more results, so the real Icing should also
+    // have more results.
+    ASSERT_THAT(search_result.next_page_token(), Ne(kInvalidNextPageToken));
   }
 }
 
@@ -1226,6 +1249,11 @@ void IcingMonkeyTestRunner::ReloadFromDisk() {
   // Destruct the icing search engine by resetting the unique pointer.
   icing_.reset();
   ASSERT_NO_FATAL_FAILURE(CreateIcingSearchEngine());
+
+  // Since the real Icing was reset, pagination tokens were invalidated.
+  // Clear the in-memory token to icing token map.
+  in_memory_icing_->ClearPaginatedResults();
+  in_memory_token_to_icing_token_.clear();
 }
 
 void IcingMonkeyTestRunner::DoOptimize() {
@@ -1275,6 +1303,7 @@ void IcingMonkeyTestRunner::CreateIcingSearchEngine() {
       GetRandomBoolean(&random_));
   icing_options.set_remove_schema_store_move_assignment(
       GetRandomBoolean(&random_));
+  icing_options.set_enable_optimize_result_states(true);
   icing_ = std::make_unique<IcingSearchEngine>(icing_options);
   ASSERT_THAT(icing_->Initialize().status(), ProtoIsOk());
 }

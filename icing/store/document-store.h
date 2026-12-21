@@ -312,7 +312,11 @@ class DocumentStore {
   // still alive. The document proto will be erased immediately.
   //
   // If deletion events are enabled (see Create()), also puts a DeletionEvent
-  // for the document into the DeletionStore.
+  // for the document into the DeletionStore. If putting it fails and
+  // ignore_deletion_event_failure is true, logs the error and deletes the
+  // document without it, so offline observers miss the deletion. Only set it
+  // for deletions whose failure is worse, e.g. would fail initialization or
+  // wipe out all data.
   //
   // NOTE:
   //    Space is not reclaimed for deleted documents until Optimize() is
@@ -321,11 +325,15 @@ class DocumentStore {
   // Returns:
   //   OK on success
   //   NOT_FOUND if the document doesn't exist (i.e. deleted or expired)
-  //   INTERNAL_ERROR on IO error, including failing to put the DeletionEvent
-  //     after the document was deleted
+  //   INTERNAL_ERROR on IO error. If putting the DeletionEvent fails, the
+  //     document isn't deleted, unless ignore_deletion_event_failure is true.
+  //     The DeletionEvent is put before the document is erased, so if erasing
+  //     fails, the DeletionEvent is kept even though the document isn't
+  //     deleted.
   //   INVALID_ARGUMENT if document_id is invalid.
   libtextclassifier3::Status Delete(DocumentId document_id,
-                                    int64_t current_time_ms);
+                                    int64_t current_time_ms,
+                                    bool ignore_deletion_event_failure = false);
 
   // Deletes the document identified by the given document_id. The document
   // proto will be erased immediately.
@@ -335,7 +343,8 @@ class DocumentStore {
   //
   // If deletion events are enabled (see Create()), also puts a DeletionEvent
   // for the document into the DeletionStore, unless the document has already
-  // been replaced by a newer document with the same namespace and uri.
+  // been replaced by a newer document with the same namespace and uri. See
+  // Delete() for ignore_deletion_event_failure.
   //
   // NOTE:
   //    Space is not reclaimed for deleted documents until Optimize() is
@@ -344,11 +353,14 @@ class DocumentStore {
   // Returns:
   //   DocumentMetadata of the deleted document on success
   //   NOT_FOUND_ERROR if the document doesn't exist or has been deleted
-  //   INTERNAL_ERROR on IO error, including failing to put the DeletionEvent
-  //     after the document was deleted
+  //   INTERNAL_ERROR on IO error. If putting the DeletionEvent fails, the
+  //     document isn't deleted, unless ignore_deletion_event_failure is true.
+  //     The DeletionEvent is put before the document is erased, so if erasing
+  //     fails, the DeletionEvent is kept even though the document isn't
+  //     deleted.
   //   INVALID_ARGUMENT_ERROR if document_id is invalid.
   libtextclassifier3::StatusOr<DocumentMetadata> ForceDelete(
-      DocumentId document_id);
+      DocumentId document_id, bool ignore_deletion_event_failure = false);
 
   // Puts the DeletionEvents of the expired documents that OptimizeInto() didn't
   // copy (see OptimizeResult::expired_document_deletion_events) into the
@@ -519,12 +531,15 @@ class DocumentStore {
   //   current_time_ms + feature_flags_.expired_document_purge_threshold_ms()
   //   will also be purged.
   //
+  // Each document is purged with ForceDelete(), with
+  // ignore_deletion_event_failure.
+  //
   // Returns:
   //   A DocumentGroupInfo that contains the information about the purged
   //     expired document metadata on success
   //   INTERNAL_ERROR on IO error
   libtextclassifier3::StatusOr<DocumentGroupInfo> PurgeExpiredDocuments(
-      int64_t current_time_ms);
+      int64_t current_time_ms, bool ignore_deletion_event_failure = false);
 
   // Returns the expiration timestamp (in milliseconds) of the document that
   // will expire next, relative to current_time_ms. If there are no more expired
@@ -989,23 +1004,26 @@ class DocumentStore {
       std::vector<DeletionEvent>* deletion_events) const;
 
   // Issues a deletion timestamp for deletion_event and puts it into
-  // deletion_store_.
+  // deletion_store_. If the put fails and ignore_deletion_event_failure is
+  // true, logs the error and returns OK.
   //
   // REQUIRES: ShouldPutDeletionEvents() is true.
   //
   // Returns:
   //   OK on success
   //   INTERNAL_ERROR on IO error
-  libtextclassifier3::Status PutDeletionEvent(DeletionEvent deletion_event);
+  libtextclassifier3::Status PutDeletionEvent(
+      DeletionEvent deletion_event, bool ignore_deletion_event_failure);
 
-  // Implementation of Delete(document_id, current_time_ms). is_replacement is
-  // true when the document is deleted because a newer document with the same
-  // namespace and uri replaced it (see InternalPut()). Unless is_replacement is
-  // true, also puts a DeletionEvent for the document if
-  // ShouldPutDeletionEvents() is true.
+  // Implementation of Delete(document_id, current_time_ms,
+  // ignore_deletion_event_failure). is_replacement is true when the document is
+  // deleted because a newer document with the same namespace and uri replaced
+  // it (see InternalPut()). Unless is_replacement is true, also puts a
+  // DeletionEvent for the document if ShouldPutDeletionEvents() is true.
   libtextclassifier3::Status InternalDelete(DocumentId document_id,
                                             int64_t current_time_ms,
-                                            bool is_replacement);
+                                            bool is_replacement,
+                                            bool ignore_deletion_event_failure);
 
   // Resets the unique_ptr to the document_key_mapper, deletes the underlying
   // file, and re-creates a new instance of the document_key_mapper .

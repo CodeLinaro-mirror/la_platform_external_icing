@@ -5006,6 +5006,96 @@ TEST_F(IcingSearchEngineInitializationTest,
               EqualsProto(expected_get_result_google::protobuf));
 }
 
+TEST_F(IcingSearchEngineInitializationTest,
+       InitializeShouldPurgeExpiredDocumentsEvenIfPuttingDeletionEventFails) {
+  SchemaProto schema =
+      SchemaBuilder()
+          .AddType(SchemaTypeConfigBuilder().SetType("Person").AddProperty(
+              PropertyConfigBuilder()
+                  .SetName("name")
+                  .SetDataTypeString(TERM_MATCH_PREFIX, TOKENIZER_PLAIN)
+                  .SetCardinality(CARDINALITY_REQUIRED)))
+          .Build();
+  DocumentProto expiring_person = DocumentBuilder()
+                                      .SetKey("namespace", "expiring")
+                                      .SetSchema("Person")
+                                      .AddStringProperty("name", "expiring")
+                                      .SetCreationTimestampMs(10)
+                                      .SetTtlMs(10000)  // Expire at 10010 ms.
+                                      .Build();
+  DocumentProto alive_person = DocumentBuilder()
+                                   .SetKey("namespace", "alive")
+                                   .SetSchema("Person")
+                                   .AddStringProperty("name", "alive")
+                                   .SetCreationTimestampMs(10)
+                                   .SetTtlMs(0)  // Never expire.
+                                   .Build();
+
+  IcingSearchEngineOptions options = GetDefaultIcingOptions();
+  options.set_enable_offline_observers(true);
+  // Initialize() only purges expired documents with delete propagation.
+  options.set_enable_delete_propagation_from(true);
+  options.set_enable_background_task_scheduler(false);
+  options.set_expired_document_purge_threshold_ms(0);
+
+  {
+    TestIcingSearchEngine icing(options, std::make_unique<Filesystem>(),
+                                std::make_unique<IcingFilesystem>(),
+                                std::make_unique<FakeClock>(),
+                                GetTestJniCache());
+    ASSERT_THAT(icing.Initialize().status(), ProtoIsOk());
+    ASSERT_THAT(icing.SetSchema(schema).status(), ProtoIsOk());
+    ASSERT_THAT(icing.Put(expiring_person).status(), ProtoIsOk());
+    ASSERT_THAT(icing.Put(alive_person).status(), ProtoIsOk());
+  }
+
+  // Fail appending to the DeletionLog while fail_deletion_log_writes is true,
+  // so that putting a DeletionEvent fails. The DeletionLog's header is written
+  // with PWrite, so it can still be initialized.
+  bool fail_deletion_log_writes = true;
+  int deletion_log_fd = -1;
+  auto mock_filesystem = std::make_unique<MockFilesystem>();
+  ON_CALL(*mock_filesystem, OpenForAppend)
+      .WillByDefault([this, &deletion_log_fd](const char* file_name) {
+        int fd = filesystem()->OpenForAppend(file_name);
+        if (std::string_view(file_name) ==
+            GetTestBaseDir() + "/deletion_dir/deletion_log") {
+          deletion_log_fd = fd;
+        }
+        return fd;
+      });
+  ON_CALL(*mock_filesystem, Write(Matcher<int>(_), _, _))
+      .WillByDefault([this, &fail_deletion_log_writes, &deletion_log_fd](
+                         int fd, const void* data, size_t data_size) {
+        if (fail_deletion_log_writes && fd == deletion_log_fd) {
+          return false;
+        }
+        return filesystem()->Write(fd, data, data_size);
+      });
+
+  // Initialize Icing again at t = 20000 ms, after the document expired.
+  auto fake_clock = std::make_unique<FakeClock>();
+  fake_clock->SetSystemTimeMilliseconds(20000);
+  TestIcingSearchEngine icing(options, std::move(mock_filesystem),
+                              std::make_unique<IcingFilesystem>(),
+                              std::move(fake_clock), GetTestJniCache());
+
+  // The purge only logs the failed put, since failing Initialize() makes the
+  // client reset all data.
+  EXPECT_THAT(icing.Initialize().status(), ProtoIsOk());
+  EXPECT_THAT(
+      icing.Get("namespace", "alive", GetResultSpecProto::default_instance())
+          .status(),
+      ProtoIsOk());
+
+  // The expired document was purged, so there is nothing left to purge.
+  fail_deletion_log_writes = false;
+  HandleExpiredDocumentsResultProto handle_expired_result =
+      icing.HandleExpiredDocuments();
+  ASSERT_THAT(handle_expired_result.status(), ProtoIsOk());
+  EXPECT_THAT(handle_expired_result.num_expired_documents(), Eq(0));
+}
+
 TEST_F(
     IcingSearchEngineInitializationTest,
     Initialize_taskSchedulerEnabled_shouldSchedulePurgingExpiredDocumentsTask) {

@@ -363,8 +363,23 @@ class IcingSearchEngine {
   //   - The caller may retry with an old token after having already processed
   //     documents that were added after it.
   // As a result, callers may receive deletions of documents they never saw,
-  // and must tolerate them. Deletions are kept for a limited time, so
-  // deletions older than that may be missing.
+  // and must tolerate them.
+  //
+  // Deletions are only kept for a limited time, and may also be lost to data
+  // loss, so deletions after the timestamp in page_token may be missing. If
+  // so, deletion_cutoff_timestamp_ms is set in the response: deletions at or
+  // before it may be missing, and the caller should resync, e.g. by looking up
+  // every document it knows about. If it is unset, no deletions are missing.
+  //
+  // The same cutoff may be returned on later calls, but its missing deletions
+  // only need to be handled once. Callers can remember the last cutoff they
+  // handled and ignore it until a different one is returned.
+  //
+  // TODO(b/592717561): deletion_cutoff_timestamp_ms may still be unset when
+  //   deletions are missing after a crash, Reset(), a wipe of lost data in
+  //   Initialize(), or when putting a deletion event fails but we still proceed
+  //   to delete the document (ignore_deletion_event_failure=true) (see
+  //   ResetDeletionStoreCutoffIfNeeded()).
   //
   // Expired documents are returned as deletions too, but only once they are
   // purged, by Optimize or HandleExpiredDocuments, with the time of the purge
@@ -925,13 +940,15 @@ class IcingSearchEngine {
       DocumentId end_document_id, int64_t current_time_ms);
 
   // Deletes documents propagated from the given deleted document ids via
-  // joinable properties with delete propagation enabled.
+  // joinable properties with delete propagation enabled, with
+  // ignore_deletion_event_failure (see DocumentStore::ForceDelete()).
   static libtextclassifier3::StatusOr<DocumentGroupInfo> PropagateDelete(
       const SchemaStore* schema_store,
       const QualifiedIdJoinIndex* qualified_id_join_index,
       DocumentStore* document_store,
       const std::unordered_set<DocumentId>& deleted_document_ids,
-      int64_t current_time_ms, bool enable_delete_propagation_from);
+      int64_t current_time_ms, bool enable_delete_propagation_from,
+      bool ignore_deletion_event_failure = false);
 
   // Rebuilds all 4 indices in the temporary directory during Stage 1 (Prepare)
   // under shared_lock if index translation optimization fails or index rebuild
@@ -1027,8 +1044,11 @@ class IcingSearchEngine {
   InitializeResultProto InitializeLocked()
       ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
-  // Helper method to the actual work to handle expired documents.
-  HandleExpiredDocumentsResultProto HandleExpiredDocumentsLocked()
+  // Helper method to the actual work to handle expired documents. Expired
+  // documents and the documents their deletion propagates to are deleted with
+  // ignore_deletion_event_failure (see DocumentStore::ForceDelete()).
+  HandleExpiredDocumentsResultProto HandleExpiredDocumentsLocked(
+      bool ignore_deletion_event_failure = false)
       ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   // Helper method to initialize member variables.
@@ -1077,11 +1097,25 @@ class IcingSearchEngine {
   // DocumentStore that can't be recreated after Optimize, this marks Icing as
   // uninitialized so that the next Initialize() recreates it.
   //
+  // DeletionStore::Optimize re-initializes deletion_store_, so its cutoff is
+  // reset afterwards if needed (see ResetDeletionStoreCutoffIfNeeded()).
+  //
   // Returns:
   //   OK on success, if deletion_store_ is null, or if deletion_store_ is still
   //   initialized after an error.
   //   INTERNAL if deletion_store_ is left uninitialized.
   libtextclassifier3::Status OptimizeDeletionStore()
+      ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // If deletion_store_ needs its cutoff reset (because it is new or lost
+  // DeletionEvents without knowing their deletion timestamps), resets it to
+  // document_store_'s last issued timestamp, which is at or after every
+  // persisted timestamp, including deletion timestamps (see the TODO in the
+  // implementation for cases it doesn't cover). Must be called after anything
+  // that (re-)initializes deletion_store_, once document_store_ exists.
+  // Failing to persist the new cutoff is logged and otherwise ignored, since
+  // the new cutoff is still used.
+  void ResetDeletionStoreCutoffIfNeeded()
       ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   // Do any initialization/recovery necessary to create DocumentStore,
@@ -1213,14 +1247,16 @@ class IcingSearchEngine {
       ICING_SHARED_LOCKS_REQUIRED(mutex_);
 
   // Deletes documents propagated from the given deleted document ids via
-  // joinable properties with delete propagation enabled.
+  // joinable properties with delete propagation enabled, with
+  // ignore_deletion_event_failure (see DocumentStore::ForceDelete()).
   //
   // Returns:
   //   A DocumentGroupInfo of the propagated documents deleted on success
   //   INTERNAL_ERROR on any I/O errors
   libtextclassifier3::StatusOr<DocumentGroupInfo> PropagateDelete(
       const std::unordered_set<DocumentId>& deleted_document_ids,
-      int64_t current_time_ms) ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+      int64_t current_time_ms, bool ignore_deletion_event_failure = false)
+      ICING_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   // Discards derived data that requires rebuild based on rebuild_info.
   //

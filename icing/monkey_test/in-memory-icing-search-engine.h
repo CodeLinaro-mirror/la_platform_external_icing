@@ -256,6 +256,10 @@ class InMemoryIcingSearchEngine {
   std::optional<PropertyJoinableInfo> GetPropertyJoinableInfo(
       const std::string& schema_type, std::string_view property_path) const;
 
+  // Clears paginated results in the in-memory Icing. Usually called when
+  // reloading from disk.
+  void ClearPaginatedResults();
+
  private:
   // A simplified version of ScoredDocumentHit for the monkey test that only
   // holds the document id and the score.
