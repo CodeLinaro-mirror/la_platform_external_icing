@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "icing/text_classifier/lib3/utils/base/status.h"
 #include "gmock/gmock.h"
@@ -682,6 +683,60 @@ TEST_F(IcuNormalizerTest, PinyinMatchEndPositionStopsAtNonHanzi) {
   term = "キャンパス";
   match_end = normalizer_->FindNormalizedMatchEndPosition(term, "foo");
   EXPECT_THAT(match_end.utf8_index(), Eq(0));
+}
+
+TEST_F(IcuNormalizerTest, PrefixMatchExpandingCharacter) {
+  NormalizerOptions options(/*max_term_byte_size=*/1000);
+  ICING_ASSERT_OK_AND_ASSIGN(auto default_normalizer,
+                             normalizer_factory::Create(options));
+
+  for (const Normalizer* normalizer :
+       {default_normalizer.get(), normalizer_.get()}) {
+    // Ligature "ﬁ" (U+FB01) expands to "fi" under NFKC.
+    std::string term = "\xEF\xAC\x81";
+    CharacterIterator match_end =
+        normalizer->FindNormalizedMatchEndPosition(term, "f");
+    EXPECT_THAT(match_end.utf8_index(), Eq(0));
+
+    // Non-NUL-terminated string_view whose backing buffer has 'i' after 'f'.
+    std::string backed_query = "fi";
+    std::string_view short_prefix(backed_query.data(), 1);
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, short_prefix);
+    EXPECT_THAT(match_end.utf8_index(), Eq(0));
+
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "fi");
+    EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("\xEF\xAC\x81"));
+
+    // ASCII prefix followed by expanding ligature: "aﬁ" -> "afi".
+    term = "a\xEF\xAC\x81";
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "af");
+    EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("a"));
+
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "afi");
+    EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("a\xEF\xAC\x81"));
+
+    // The query ends partway through the second ligature.
+    // Only the first fully matched ligature should be included.
+    term = "ﬁﬁ";
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "fif");
+    EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("ﬁ"));
+
+    // Multi-character ligature "ﬃ" (U+FB03) expands to "ffi".
+    term = "\xEF\xAC\x83";
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "f");
+    EXPECT_THAT(match_end.utf8_index(), Eq(0));
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "ff");
+    EXPECT_THAT(match_end.utf8_index(), Eq(0));
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "ffi");
+    EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("\xEF\xAC\x83"));
+
+    // Squared Katakana "㌀" (U+3300) expands to "アパート" (12 UTF-8 bytes).
+    term = "㌀";
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "ア");
+    EXPECT_THAT(match_end.utf8_index(), Eq(0));
+    match_end = normalizer->FindNormalizedMatchEndPosition(term, "アパート");
+    EXPECT_THAT(term.substr(0, match_end.utf8_index()), Eq("㌀"));
+  }
 }
 
 }  // namespace

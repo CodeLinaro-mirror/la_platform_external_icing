@@ -13261,6 +13261,89 @@ TEST_F(IcingSearchEngineSearchTest, PinyinSnippetRetrievalExactAndPrefix) {
   }
 }
 
+TEST_F(IcingSearchEngineSearchTest, SearchSnippetPrefixExpandingCharacter) {
+  if (IsCfStringTokenization() || IsReverseJniTokenization()) {
+    GTEST_SKIP() << "Expanding character normalization requires ICU.";
+  }
+
+  IcingSearchEngineOptions options = GetDefaultIcingOptions();
+  options.set_icu_data_file_absolute_path(
+      GetTestFilePath("icing/icu.dat"));
+  IcingSearchEngine icing(options, GetTestJniCache());
+  InitializeResultProto init_result = icing.Initialize();
+  ASSERT_THAT(init_result.status(), ProtoIsOk());
+  if (init_result.initialize_stats().icu_normalizer_creation_status().code() !=
+      StatusProto::OK) {
+    GTEST_SKIP()
+        << "Expanding character normalization requires ICU normalizer.";
+  }
+  ASSERT_THAT(icing.SetSchema(CreateMessageSchema()).status(), ProtoIsOk());
+
+  // "ﬁ" (U+FB01) normalizes to "fi"; "aﬁ" normalizes to "afi".
+  ASSERT_THAT(
+      icing.Put(CreateMessageDocument("namespace", "uri1", "\xEF\xAC\x81"))
+          .status(),
+      ProtoIsOk());
+  ASSERT_THAT(
+      icing.Put(CreateMessageDocument("namespace", "uri2", "a\xEF\xAC\x81"))
+          .status(),
+      ProtoIsOk());
+
+  ResultSpecProto result_spec;
+  result_spec.mutable_snippet_spec()->set_max_window_utf32_length(64);
+  result_spec.mutable_snippet_spec()->set_num_matches_per_property(5);
+  result_spec.mutable_snippet_spec()->set_num_to_snippet(5);
+
+  SearchSpecProto search_spec;
+  search_spec.set_term_match_type(TermMatchType::PREFIX);
+
+  // 1. Shorter prefix "f" matches "ﬁ" ("fi"), with no partial-character
+  // snippet submatch.
+  search_spec.set_query("f");
+  SearchResultProto results =
+      icing.Search(search_spec, GetDefaultScoringSpec(), result_spec);
+  EXPECT_THAT(results.status(), ProtoIsOk());
+  ASSERT_THAT(results.results(), SizeIs(1));
+  EXPECT_THAT(results.results(0).document().uri(), Eq("uri1"));
+  EXPECT_THAT(results.results(0).snippet().entries(), IsEmpty());
+
+  // 2. Full normalized match "fi" snippets the entire ligature "ﬁ".
+  search_spec.set_query("fi");
+  results = icing.Search(search_spec, GetDefaultScoringSpec(), result_spec);
+  EXPECT_THAT(results.status(), ProtoIsOk());
+  ASSERT_THAT(results.results(), SizeIs(1));
+  EXPECT_THAT(results.results(0).document().uri(), Eq("uri1"));
+  {
+    const DocumentProto& doc = results.results(0).document();
+    const SnippetProto& snippet = results.results(0).snippet();
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)),
+                ElementsAre("\xEF\xAC\x81"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)),
+                ElementsAre("\xEF\xAC\x81"));
+  }
+
+  // 3. Prefix "af" on "aﬁ" ("afi") snippets submatch "a" and stops before the
+  // partially matched ligature.
+  search_spec.set_query("af");
+  results = icing.Search(search_spec, GetDefaultScoringSpec(), result_spec);
+  EXPECT_THAT(results.status(), ProtoIsOk());
+  ASSERT_THAT(results.results(), SizeIs(1));
+  EXPECT_THAT(results.results(0).document().uri(), Eq("uri2"));
+  {
+    const DocumentProto& doc = results.results(0).document();
+    const SnippetProto& snippet = results.results(0).snippet();
+    ASSERT_THAT(snippet.entries(), SizeIs(1));
+    std::string_view content =
+        GetString(&doc, snippet.entries(0).property_name());
+    EXPECT_THAT(GetMatches(content, snippet.entries(0)),
+                ElementsAre("a\xEF\xAC\x81"));
+    EXPECT_THAT(GetSubMatches(content, snippet.entries(0)), ElementsAre("a"));
+  }
+}
+
 }  // namespace
 }  // namespace lib
 }  // namespace icing

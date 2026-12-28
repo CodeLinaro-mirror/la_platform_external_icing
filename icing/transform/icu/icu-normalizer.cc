@@ -415,8 +415,9 @@ IcuNormalizer::TermTransformer::FindNormalizedNonLatinMatchEndPosition(
     }
 
     for (int i = 0; i < c8_length; ++i) {
-      if (normalized_buffer[i] !=
-          normalized_term[normalized_char_itr.utf8_index() + i]) {
+      if (normalized_char_itr.utf8_index() + i >= normalized_term.length() ||
+          normalized_buffer[i] !=
+              normalized_term[normalized_char_itr.utf8_index() + i]) {
         return char_itr;
       }
     }

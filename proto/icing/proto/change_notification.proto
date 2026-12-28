@@ -78,17 +78,49 @@ message DocumentChangeResponseProto {
 
   // An opaque token that can be passed to the next call to
   // IcingSearchEngine.GetDocumentChanges to retrieve the next page of changes.
-  // A valid pagination token is required to fetch other pages of results.
+  // Pass back the whole token, including position. Keeping only
+  // last_sync_timestamp_ms is still correct, but the next page may then return
+  // changes again, and may return the same page every time if many changes
+  // share one timestamp.
+  //
+  // Paging itself never skips a change, but deletions may still be missing,
+  // as reported by deletion_cutoff_timestamp_ms. It may return a change more
+  // than once, e.g. if position can't be used (see below), so callers must
+  // handle duplicates.
+  // Next tag: 3
   message PaginationToken {
-    // The latest timestamp of all the changes in this response. This value can
-    // be used in the next call to IcingSearchEngine.GetDocumentChanges to get
-    // the next page of changes.
+    // The next page returns changes after this time, in milliseconds since
+    // epoch. Changes at or before it were returned by this page or earlier
+    // ones, except deletions that may be missing (see
+    // deletion_cutoff_timestamp_ms).
     optional int64 last_sync_timestamp_ms = 1;
+
+    // Where the previous page stopped among the changes at
+    // last_sync_timestamp_ms + 1, if it stopped partway through them. Many
+    // changes can share one timestamp, e.g. documents written before change
+    // tracking was enabled.
+    //
+    // The next page continues right after the document named here. If that
+    // document has since been deleted or updated, or Icing has been optimized
+    // or recovered from data loss, position is ignored and the next page starts
+    // over at last_sync_timestamp_ms + 1, returning some changes again.
+    // Next tag: 3
+    message Position {
+      // Internal id of the last document returned at that timestamp.
+      optional int32 document_id = 1;
+
+      // Fingerprint of that document's namespace and uri, used to check that
+      // document_id still refers to the same document.
+      optional fixed64 key_fingerprint = 2;
+    }
+    optional Position position = 2;
   }
 
   // Whether or not there are more changes available.
   // - If true, use the next_page_token to fetch the next page of changes.
   // - If false, there are no more changes available.
+  // A page may have fewer changes than the page size limit even if there are
+  // more changes.
   optional bool has_more_changes = 3;
 
   // The pagination token returned in this response to be used in the next call
