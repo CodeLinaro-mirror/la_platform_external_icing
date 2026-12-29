@@ -33,8 +33,8 @@
 #include "icing/absl_ports/canonical_errors.h"
 #include "icing/absl_ports/str_cat.h"
 #include "icing/absl_ports/str_join.h"
-#include "icing/index/embed/doc-hit-info-iterator-embedding-v1.h"
 #include "icing/index/embed/doc-hit-info-iterator-embedding-v2.h"
+#include "icing/index/embed/embedding-index.h"
 #include "icing/index/embed/embedding-query-results.h"
 #include "icing/index/iterator/doc-hit-info-iterator-all-document-id.h"
 #include "icing/index/iterator/doc-hit-info-iterator-and.h"
@@ -199,12 +199,10 @@ QueryVisitor::CreateTermIterator(const QueryTerm& query_term) {
           std::unique_ptr<DocHitInfoIterator> term_iterator,
           index_.GetIterator(query_term.term, unnormalized_term_start,
                              query_term.raw_term.length(), kSectionIdMaskAll,
-                             search_spec_.term_match_type(),
-                             needs_term_frequency_info_));
+                             match_type, needs_term_frequency_info_));
       query_term_iterators_[query_term.term] =
           DocHitInfoIteratorFilter::ApplyFilter(
-              std::move(term_iterator), filter_predicate_,
-              feature_flags_.enable_passing_filter_to_children());
+              std::move(term_iterator), filter_predicate_);
     }
   }
 
@@ -354,8 +352,8 @@ libtextclassifier3::StatusOr<PendingValue> QueryVisitor::SearchFunction(
         &index_, &numeric_index_, &embedding_index_, &document_store_,
         &schema_store_, &normalizer_, &tokenizer_, join_children_fetcher_,
         search_spec_, filter_predicate_, needs_term_frequency_info_,
-        get_embedding_match_info_, &feature_flags_, pending_property_restricts_,
-        processing_not_, current_time_ms_);
+        get_embedding_match_info_, &feature_flags_, &embedding_query_results_,
+        pending_property_restricts_, processing_not_, current_time_ms_);
     tree_root->Accept(&query_visitor);
     ICING_ASSIGN_OR_RETURN(query_result,
                            std::move(query_visitor).ConsumeResults());
@@ -466,32 +464,30 @@ libtextclassifier3::StatusOr<PendingValue> QueryVisitor::SemanticSearchFunction(
   // Create and return iterator.
   ICING_ASSIGN_OR_RETURN(
       EmbeddingQueryResults::EmbeddingQueryMatchInfoMap * info_map,
-      embedding_query_results_.GetOrCreateMatchInfoMap(vector_index,
-                                                       metric_type));
+      embedding_query_results_.GetOrCreateMatchInfoMap(
+          static_cast<int>(vector_index), metric_type));
+  const PropertyProto::VectorProto& query_vector =
+      search_spec_.embedding_query_vectors(static_cast<int>(vector_index));
   std::unique_ptr<DocHitInfoIterator> iterator;
-  if (feature_flags_.enable_embedding_iterator_v2()) {
+  std::vector<uint32_t> cluster_ids;
+  int32_t nprobe = search_spec_.embedding_query_nprobe();
+  if (nprobe > 0) {
+    // Positive nprobe value indicates that IVF search should be performed.
     ICING_ASSIGN_OR_RETURN(
-        iterator,
-        DocHitInfoIteratorEmbeddingV2::Create(
-            &search_spec_.embedding_query_vectors(vector_index), metric_type,
-            low, high, info_map, embedding_query_results_.global_scores.get(),
-            get_embedding_match_info_
-                ? embedding_query_results_.global_section_infos.get()
-                : nullptr,
-            &embedding_index_, &document_store_, &schema_store_,
-            current_time_ms_));
-  } else {
-    ICING_ASSIGN_OR_RETURN(
-        iterator,
-        DocHitInfoIteratorEmbeddingV1::Create(
-            &search_spec_.embedding_query_vectors(vector_index), metric_type,
-            low, high, info_map, embedding_query_results_.global_scores.get(),
-            get_embedding_match_info_
-                ? embedding_query_results_.global_section_infos.get()
-                : nullptr,
-            &embedding_index_, &document_store_, &schema_store_,
-            current_time_ms_));
+        cluster_ids,
+        embedding_index_.GetClosestClusterIdsByDistance(query_vector, nprobe));
+    cluster_ids.push_back(embedding_util::kIvfDeltaStoreClusterId);
   }
+  cluster_ids.push_back(embedding_util::kLinearSearchClusterId);
+  ICING_ASSIGN_OR_RETURN(
+      iterator, DocHitInfoIteratorEmbeddingV2::Create(
+                    &query_vector, metric_type, low, high, info_map,
+                    embedding_query_results_.global_scores.get(),
+                    get_embedding_match_info_
+                        ? embedding_query_results_.global_section_infos.get()
+                        : nullptr,
+                    cluster_ids, &embedding_index_, &document_store_,
+                    &schema_store_, current_time_ms_));
   return PendingValue(std::move(iterator));
 }
 
@@ -616,7 +612,8 @@ QueryVisitor::ProduceTextTokenIterators(QueryTerm text_value) {
       ICING_ASSIGN_OR_RETURN(
           raw_token, string_util::FindEscapedToken(raw_text, token.text));
     }
-    normalized_term = normalizer_.NormalizeTerm(token.text);
+    normalized_term =
+        normalizer_.NormalizeTerm(token.text, /*is_query_term=*/true);
     bool should_prefix_match = reached_final_token && text_value.is_prefix_val;
     QueryTerm term_value{std::move(normalized_term.text), raw_token,
                          should_prefix_match};
@@ -741,7 +738,7 @@ libtextclassifier3::StatusOr<PendingValue> QueryVisitor::ProcessAndOperator(
       std::vector<std::unique_ptr<DocHitInfoIterator>> iterators,
       PopAllPendingIterators());
   return PendingValue(query_optimization_util::OptimizeAndIteratorsIfPossible(
-      std::move(iterators), feature_flags_));
+      std::move(iterators)));
 }
 
 libtextclassifier3::StatusOr<PendingValue> QueryVisitor::ProcessOrOperator(
@@ -1160,7 +1157,7 @@ libtextclassifier3::StatusOr<QueryResults> QueryVisitor::ConsumeResults() && {
   results.root_iterator = std::move(iterator_or).ValueOrDie();
   results.query_term_iterators = std::move(query_term_iterators_);
   results.query_terms = std::move(property_query_terms_map_);
-  results.embedding_query_results = std::move(embedding_query_results_);
+  results.embedding_query_results = std::move(owned_embedding_query_results_);
   results.features_in_use = std::move(features_);
   return results;
 }

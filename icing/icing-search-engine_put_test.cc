@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include <chrono>  // NOLINT
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>  // NOLINT
 #include <utility>
 
@@ -25,6 +27,7 @@
 #include "gtest/gtest.h"
 #include "icing/document-builder.h"
 #include "icing/file/filesystem.h"
+#include "icing/file/mock-filesystem.h"
 #include "icing/icing-search-engine.h"
 #include "icing/jni/jni-cache.h"
 #include "icing/legacy/index/icing-mock-filesystem.h"
@@ -61,12 +64,14 @@ namespace lib {
 
 namespace {
 
+using ::icing::lib::portable_equals_proto::EqualsProto;
+using ::testing::_;
 using ::testing::Eq;
-using ::testing::EqualsProto;
 using ::testing::Ge;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Le;
+using ::testing::Matcher;
 using ::testing::SizeIs;
 
 constexpr std::string_view kIpsumText =
@@ -140,8 +145,6 @@ IcingSearchEngineOptions GetDefaultIcingOptions() {
   IcingSearchEngineOptions icing_options;
   icing_options.set_base_dir(GetTestBaseDir());
   icing_options.set_enable_repeated_field_joins(true);
-  icing_options.set_enable_soft_index_restoration(true);
-  icing_options.set_enable_qualified_id_join_index_v3(true);
   icing_options.set_enable_delete_propagation_from(true);
   return icing_options;
 }
@@ -379,6 +382,66 @@ TEST_F(IcingSearchEnginePutTest, PutDocumentReplacementSucceeds) {
   EXPECT_TRUE(put_result_proto.was_replacement());
 }
 
+TEST_F(IcingSearchEnginePutTest,
+       PutSetsDocumentTimestampsWhenOfflineObserversEnabled) {
+  IcingSearchEngineOptions options = GetDefaultIcingOptions();
+  options.set_enable_offline_observers(true);
+  auto fake_clock = std::make_unique<FakeClock>();
+  FakeClock* fake_clock_ptr = fake_clock.get();
+  TestIcingSearchEngine icing(options, std::make_unique<Filesystem>(),
+                              std::make_unique<IcingFilesystem>(),
+                              std::move(fake_clock), GetTestJniCache());
+  ASSERT_THAT(icing.Initialize().status(), ProtoIsOk());
+  ASSERT_THAT(icing.SetSchema(CreateMessageSchema()).status(), ProtoIsOk());
+
+  fake_clock_ptr->SetSystemTimeMilliseconds(1000);
+  ASSERT_THAT(icing.Put(CreateMessageDocument("namespace", "uri")).status(),
+              ProtoIsOk());
+  GetResultProto get_result =
+      icing.Get("namespace", "uri", GetResultSpecProto::default_instance());
+  ASSERT_THAT(get_result.status(), ProtoIsOk());
+  EXPECT_THAT(get_result.document().last_update_timestamp_ms(), Eq(1000));
+  EXPECT_THAT(get_result.document().original_creation_timestamp_ms(), Eq(1000));
+
+  // Updating the document issues a new last update timestamp and keeps the
+  // original creation timestamp.
+  fake_clock_ptr->SetSystemTimeMilliseconds(2000);
+  ASSERT_THAT(icing.Put(CreateMessageDocument("namespace", "uri")).status(),
+              ProtoIsOk());
+  get_result =
+      icing.Get("namespace", "uri", GetResultSpecProto::default_instance());
+  ASSERT_THAT(get_result.status(), ProtoIsOk());
+  EXPECT_THAT(get_result.document().last_update_timestamp_ms(), Eq(2000));
+  EXPECT_THAT(get_result.document().original_creation_timestamp_ms(), Eq(1000));
+}
+
+TEST_F(IcingSearchEnginePutTest,
+       PutDoesNotSetDocumentTimestampsWhenOfflineObserversDisabled) {
+  IcingSearchEngineOptions options = GetDefaultIcingOptions();
+  options.set_enable_offline_observers(false);
+  IcingSearchEngine icing(options, GetTestJniCache());
+  ASSERT_THAT(icing.Initialize().status(), ProtoIsOk());
+  ASSERT_THAT(icing.SetSchema(CreateMessageSchema()).status(), ProtoIsOk());
+
+  DocumentProto document = CreateMessageDocument("namespace", "uri");
+  ASSERT_THAT(icing.Put(document).status(), ProtoIsOk());
+  GetResultProto get_result =
+      icing.Get("namespace", "uri", GetResultSpecProto::default_instance());
+  ASSERT_THAT(get_result.status(), ProtoIsOk());
+  EXPECT_THAT(get_result.document(), EqualsProto(document));
+
+  // Any timestamps already on the incoming document (e.g. from Get() -> modify
+  // -> Put() on a document put while the flag was enabled) are cleared.
+  DocumentProto document_with_timestamps = document;
+  document_with_timestamps.set_last_update_timestamp_ms(1000);
+  document_with_timestamps.set_original_creation_timestamp_ms(1000);
+  ASSERT_THAT(icing.Put(document_with_timestamps).status(), ProtoIsOk());
+  get_result =
+      icing.Get("namespace", "uri", GetResultSpecProto::default_instance());
+  ASSERT_THAT(get_result.status(), ProtoIsOk());
+  EXPECT_THAT(get_result.document(), EqualsProto(document));
+}
+
 TEST_F(IcingSearchEnginePutTest, PutDocumentShouldLogFunctionLatency) {
   DocumentProto document = DocumentBuilder()
                                .SetKey("icing", "fake_type/0")
@@ -527,6 +590,72 @@ TEST_F(IcingSearchEnginePutTest, PutDocumentIndexFailureDeletion) {
   GetResultProto get_result =
       icing.Get("namespace", "uri1", GetResultSpecProto::default_instance());
   ASSERT_THAT(get_result.status(), ProtoStatusIs(StatusProto::NOT_FOUND));
+}
+
+TEST_F(IcingSearchEnginePutTest,
+       PutIndexFailureDeletionDoesNotResetIfPuttingDeletionEventFails) {
+  IcingSearchEngineOptions options = GetDefaultIcingOptions();
+  options.set_enable_offline_observers(true);
+  // Never truncate tokens, so that the token below is too large for the
+  // lexicon and fails to index.
+  options.set_max_token_length(std::numeric_limits<int32_t>::max());
+
+  // Fail appending to the DeletionLog while fail_deletion_log_writes is true,
+  // so that putting a DeletionEvent fails.
+  bool fail_deletion_log_writes = false;
+  int deletion_log_fd = -1;
+  auto mock_filesystem = std::make_unique<MockFilesystem>();
+  ON_CALL(*mock_filesystem, OpenForAppend)
+      .WillByDefault([this, &deletion_log_fd](const char* file_name) {
+        int fd = filesystem()->OpenForAppend(file_name);
+        if (std::string_view(file_name) ==
+            GetTestBaseDir() + "/deletion_dir/deletion_log") {
+          deletion_log_fd = fd;
+        }
+        return fd;
+      });
+  ON_CALL(*mock_filesystem, Write(Matcher<int>(_), _, _))
+      .WillByDefault([this, &fail_deletion_log_writes, &deletion_log_fd](
+                         int fd, const void* data, size_t data_size) {
+        if (fail_deletion_log_writes && fd == deletion_log_fd) {
+          return false;
+        }
+        return filesystem()->Write(fd, data, data_size);
+      });
+
+  TestIcingSearchEngine icing(options, std::move(mock_filesystem),
+                              std::make_unique<IcingFilesystem>(),
+                              std::make_unique<FakeClock>(), GetTestJniCache());
+  ASSERT_THAT(icing.Initialize().status(), ProtoIsOk());
+  ASSERT_THAT(icing.SetSchema(CreateMessageSchema()).status(), ProtoIsOk());
+  ASSERT_THAT(icing.Put(CreateMessageDocument("namespace", "alive")).status(),
+              ProtoIsOk());
+
+  // The document fails to index, so Put() deletes it again, and putting its
+  // DeletionEvent fails.
+  fail_deletion_log_writes = true;
+  DocumentProto unindexable_document =
+      DocumentBuilder()
+          .SetKey("namespace", "unindexable")
+          .SetSchema("Message")
+          .AddStringProperty("body",
+                             std::string(kMaxSupportedDocumentSize - 256, 'p'))
+          .Build();
+  EXPECT_THAT(icing.Put(unindexable_document).status(),
+              ProtoStatusIs(StatusProto::OUT_OF_SPACE));
+  fail_deletion_log_writes = false;
+
+  // The deletion only logs the failed put instead of wiping out all data, so
+  // the other document is still there.
+  EXPECT_THAT(
+      icing.Get("namespace", "alive", GetResultSpecProto::default_instance())
+          .status(),
+      ProtoIsOk());
+  EXPECT_THAT(icing
+                  .Get("namespace", "unindexable",
+                       GetResultSpecProto::default_instance())
+                  .status(),
+              ProtoStatusIs(StatusProto::NOT_FOUND));
 }
 
 TEST_F(IcingSearchEnginePutTest, PutAndGetDocumentWithBlobHandle) {
@@ -766,8 +895,6 @@ TEST_F(
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
   options.set_enable_background_task_scheduler(false);
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -858,8 +985,6 @@ TEST_F(IcingSearchEnginePutTest,
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
   options.set_enable_background_task_scheduler(true);
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -981,8 +1106,6 @@ TEST_F(IcingSearchEnginePutTest,
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
   options.set_enable_background_task_scheduler(true);
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -1114,8 +1237,6 @@ TEST_F(IcingSearchEnginePutTest,
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
   options.set_enable_background_task_scheduler(true);
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -1235,8 +1356,6 @@ TEST_F(IcingSearchEnginePutTest,
                             .Build();
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -1299,8 +1418,6 @@ TEST_F(
           .Build();
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -1361,8 +1478,6 @@ TEST_F(
                             .Build();
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -1417,8 +1532,6 @@ TEST_F(IcingSearchEnginePutTest,
           .Build();
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -1478,8 +1591,6 @@ TEST_F(IcingSearchEnginePutTest,
                             .Build();
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -1543,8 +1654,6 @@ TEST_F(IcingSearchEnginePutTest,
                             .Build();
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 
@@ -1641,8 +1750,6 @@ TEST_F(
                              .Build();
 
   IcingSearchEngineOptions options = GetDefaultIcingOptions();
-  options.set_enable_qualified_id_join_index_v3(true);
-  options.set_enable_soft_index_restoration(true);
   options.set_enable_delete_propagation_from(true);
   options.set_expired_document_purge_threshold_ms(0);
 

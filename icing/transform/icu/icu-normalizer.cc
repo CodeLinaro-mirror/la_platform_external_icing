@@ -15,7 +15,9 @@
 #include "icing/transform/icu/icu-normalizer.h"
 
 #include <cctype>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,6 +25,7 @@
 #include "icing/text_classifier/lib3/utils/base/statusor.h"
 #include "icing/absl_ports/canonical_errors.h"
 #include "icing/absl_ports/str_cat.h"
+#include "icing/transform/normalizer-options.h"
 #include "icing/transform/normalizer.h"
 #include "icing/util/character-iterator.h"
 #include "icing/util/i18n-utils.h"
@@ -30,8 +33,10 @@
 #include "icing/util/status-macros.h"
 #include "unicode/umachine.h"
 #include "unicode/unorm2.h"
+#include "unicode/uscript.h"
 #include "unicode/ustring.h"
 #include "unicode/utrans.h"
+#include "unicode/utypes.h"
 
 namespace icing {
 namespace lib {
@@ -54,10 +59,6 @@ constexpr UChar kTransformRulesUtf16[] =
     "[:Greek:] NFD; "               // Decompose Greek letters
     "[:Nonspacing Mark:] Remove; "  // Remove accent / diacritic marks
     "NFKC";                         // Decompose and compose everything
-
-// Length of the transform rules excluding the terminating NULL.
-constexpr int kTransformRulesLength =
-    sizeof(kTransformRulesUtf16) / sizeof(kTransformRulesUtf16[0]) - 1;
 
 // Transforms a Unicode character with diacritics to its counterpart in ASCII
 // range. E.g. "ü" -> "u". Result will be set to char_out. Returns true if
@@ -99,6 +100,58 @@ bool DiacriticCharToAscii(const UNormalizer2* normalizer2, UChar32 uchar32_in,
   return false;
 }
 
+std::u16string BuildIcuNormalizerRules(
+    const NormalizerRulesConfig& config) {
+  std::string rules_utf8;
+
+  // 1. Lowercase mapping (always enabled in standard rules).
+  rules_utf8 += "Lower; ";
+
+  // 2. Hanzi-to-Pinyin transliteration (if requested).
+  if (config.enable_pinyin_normalization) {
+    rules_utf8 += "Han-Latin; ";
+  }
+
+  // 3. Latin-ASCII conversion
+  rules_utf8 += "Latin-ASCII; ";
+
+  // 4. Japanese Katakana mappings
+  rules_utf8 += "Hiragana-Katakana; ";
+
+  // 5. Diacritics/Accents Removal
+  rules_utf8 += "[:Latin:] NFD; ";
+  rules_utf8 += "[:Greek:] NFD; ";
+  rules_utf8 += "[:Nonspacing Mark:] Remove; ";
+
+  // 6. Unicode NFKC normalization
+  rules_utf8 += "NFKC; ";
+
+  auto rules_utf16_or = i18n_utils::Utf8ToUtf16(rules_utf8);
+  if (!rules_utf16_or.ok()) {
+    ICING_LOG(WARNING)
+        << "Failed to convert rule string to UTF-16, falling back to defaults";
+    return std::u16string(
+        reinterpret_cast<const char16_t*>(kTransformRulesUtf16));
+  }
+  return std::move(rules_utf16_or).ValueOrDie();
+}
+
+bool IsHanzi(UChar32 c) {
+  UErrorCode status = U_ZERO_ERROR;
+  return uscript_getScript(c, &status) == USCRIPT_HAN && U_SUCCESS(status);
+}
+
+bool HasHanzi(std::string_view text) {
+  CharacterIterator itr(text);
+  while (itr.utf8_index() < text.length()) {
+    if (IsHanzi(itr.GetCurrentChar())) {
+      return true;
+    }
+    itr.AdvanceToUtf32(itr.utf32_index() + 1);
+  }
+  return false;
+}
+
 }  // namespace
 
 // Creates a IcuNormalizer with a valid TermTransformer instance.
@@ -107,24 +160,37 @@ bool DiacriticCharToAscii(const UNormalizer2* normalizer2, UChar32 uchar32_in,
 // we need some custom transform rules other than NFC/NFKC we have to use
 // TermTransformer as a custom transform rule executor.
 libtextclassifier3::StatusOr<std::unique_ptr<IcuNormalizer>>
-IcuNormalizer::Create(int max_term_byte_size) {
+IcuNormalizer::Create(int max_term_byte_size,
+                      const NormalizerRulesConfig& rules_config) {
+  std::u16string standard_rules = BuildIcuNormalizerRules(kCanonicalRules);
   ICING_ASSIGN_OR_RETURN(
       std::unique_ptr<IcuNormalizer::TermTransformer> term_transformer,
-      IcuNormalizer::TermTransformer::Create());
+      IcuNormalizer::TermTransformer::Create(standard_rules));
+
+  std::unique_ptr<IcuNormalizer::TermTransformer> pinyin_transformer = nullptr;
+  if (rules_config.enable_pinyin_normalization) {
+    std::u16string pinyin_rules = BuildIcuNormalizerRules(rules_config);
+    ICING_ASSIGN_OR_RETURN(
+        pinyin_transformer,
+        IcuNormalizer::TermTransformer::Create(pinyin_rules));
+  }
 
   return std::unique_ptr<IcuNormalizer>(
-      new IcuNormalizer(std::move(term_transformer), max_term_byte_size));
+      new IcuNormalizer(std::move(term_transformer),
+                        std::move(pinyin_transformer), max_term_byte_size));
 }
 
 IcuNormalizer::IcuNormalizer(
     std::unique_ptr<IcuNormalizer::TermTransformer> term_transformer,
+    std::unique_ptr<IcuNormalizer::TermTransformer> pinyin_transformer,
     int max_term_byte_size)
     : term_transformer_(std::move(term_transformer)),
+      pinyin_transformer_(std::move(pinyin_transformer)),
       max_term_byte_size_(max_term_byte_size) {}
 
 Normalizer::NormalizedTerm IcuNormalizer::NormalizeTerm(
-    const std::string_view term) const {
-  NormalizedTerm normalized_text = {""};
+    const std::string_view term, bool is_query_term) const {
+  NormalizedTerm normalized_text = {/*text=*/"", /*pinyin_term=*/std::nullopt};
 
   if (term.empty()) {
     return normalized_text;
@@ -153,6 +219,19 @@ Normalizer::NormalizedTerm IcuNormalizer::NormalizeTerm(
 
   if (normalized_text.text.length() > max_term_byte_size_) {
     i18n_utils::SafeTruncateUtf8(&normalized_text.text, max_term_byte_size_);
+  }
+
+  if (!is_query_term && pinyin_transformer_ != nullptr && HasHanzi(term)) {
+    TermTransformer::TransformResult pinyin_result =
+        pinyin_transformer_->Transform(term);
+    if (pinyin_result.transformed_term.length() > max_term_byte_size_) {
+      i18n_utils::SafeTruncateUtf8(&pinyin_result.transformed_term,
+                                   max_term_byte_size_);
+    }
+    if (!pinyin_result.transformed_term.empty() &&
+        pinyin_result.transformed_term != normalized_text.text) {
+      normalized_text.pinyin_term = std::move(pinyin_result.transformed_term);
+    }
   }
 
   return normalized_text;
@@ -188,11 +267,12 @@ IcuNormalizer::NormalizeLatinResult IcuNormalizer::NormalizeLatin(
 }
 
 libtextclassifier3::StatusOr<std::unique_ptr<IcuNormalizer::TermTransformer>>
-IcuNormalizer::TermTransformer::Create() {
+IcuNormalizer::TermTransformer::Create(const std::u16string& rules) {
   UErrorCode status = U_ZERO_ERROR;
   UTransliterator* term_transformer = utrans_openU(
-      kTransformRulesUtf16, kTransformRulesLength, UTRANS_FORWARD,
-      /*rules=*/nullptr, /*rulesLength=*/0, /*parseError=*/nullptr, &status);
+      reinterpret_cast<const UChar*>(rules.data()),
+      static_cast<int32_t>(rules.length()), UTRANS_FORWARD, /*rules=*/nullptr,
+      /*rulesLength=*/0, /*parseError=*/nullptr, &status);
 
   if (U_FAILURE(status)) {
     return absl_ports::InternalError("Failed to create UTransliterator.");
@@ -351,6 +431,87 @@ IcuNormalizer::TermTransformer::FindNormalizedNonLatinMatchEndPosition(
   return char_itr;
 }
 
+CharacterIterator IcuNormalizer::TermTransformer::FindPinyinMatchEndPosition(
+    std::string_view term, CharacterIterator char_itr,
+    std::string_view pinyin_query) const {
+  CharacterIterator query_char_itr(pinyin_query);
+  UErrorCode status = U_ZERO_ERROR;
+
+  constexpr int kUtf16CharBufferLength = 16;
+  UChar c16[kUtf16CharBufferLength];
+  int32_t c16_length;
+  int32_t limit;
+
+  constexpr int kCharBufferLength = 32;
+  char normalized_buffer[kCharBufferLength];
+  int32_t c8_length;
+  while (char_itr.utf8_index() < term.length() &&
+         query_char_itr.utf8_index() < pinyin_query.length()) {
+    // Skip any whitespace in query to align space-separated syllables.
+    while (query_char_itr.utf8_index() < pinyin_query.length() &&
+           pinyin_query[query_char_itr.utf8_index()] == ' ') {
+      query_char_itr.AdvanceToUtf8(query_char_itr.utf8_index() + 1);
+    }
+    if (query_char_itr.utf8_index() >= pinyin_query.length()) {
+      break;
+    }
+
+    UChar32 c = char_itr.GetCurrentChar();
+    if (!IsHanzi(c)) {
+      break;
+    }
+    int c_length = i18n_utils::GetUtf8Length(c);
+    u_strFromUTF8(c16, kUtf16CharBufferLength, &c16_length,
+                  term.data() + char_itr.utf8_index(),
+                  /*srcLength=*/c_length, &status);
+    if (U_FAILURE(status)) {
+      break;
+    }
+
+    limit = c16_length;
+    utrans_transUChars(u_transliterator_, c16, &c16_length,
+                       kUtf16CharBufferLength,
+                       /*start=*/0, &limit, &status);
+    if (U_FAILURE(status)) {
+      break;
+    }
+
+    u_strToUTF8(normalized_buffer, kCharBufferLength, &c8_length, c16,
+                c16_length, &status);
+    if (U_FAILURE(status)) {
+      break;
+    }
+
+    // Trim any leading or trailing spaces in the transformed buffer.
+    int norm_start = 0;
+    while (norm_start < c8_length && normalized_buffer[norm_start] == ' ') {
+      ++norm_start;
+    }
+    int norm_end = c8_length;
+    while (norm_end > norm_start && normalized_buffer[norm_end - 1] == ' ') {
+      --norm_end;
+    }
+    int effective_length = norm_end - norm_start;
+
+    for (int i = 0; i < effective_length; ++i) {
+      if (query_char_itr.utf8_index() + i >= pinyin_query.length() ||
+          normalized_buffer[norm_start + i] !=
+              pinyin_query[query_char_itr.utf8_index() + i]) {
+        // Query term ended mid-syllable or mismatched. Only complete syllable
+        // matches are valid for Pinyin, so do not include this character.
+        return char_itr;
+      }
+    }
+    query_char_itr.AdvanceToUtf8(query_char_itr.utf8_index() +
+                                 effective_length);
+    char_itr.AdvanceToUtf32(char_itr.utf32_index() + 1);
+  }
+  if (U_FAILURE(status)) {
+    ICING_LOG(WARNING) << "Failed to transliterate UTF8 Hanzi term: " << term;
+  }
+  return char_itr;
+}
+
 CharacterIterator IcuNormalizer::FindNormalizedMatchEndPosition(
     std::string_view term, std::string_view normalized_term) const {
   UErrorCode status = U_ZERO_ERROR;
@@ -371,8 +532,17 @@ CharacterIterator IcuNormalizer::FindNormalizedMatchEndPosition(
   // portion.
   std::string_view rest_normalized_term =
       normalized_term.substr(normalized_char_itr.utf8_index());
-  return term_transformer_->FindNormalizedNonLatinMatchEndPosition(
-      term, char_itr, rest_normalized_term);
+  CharacterIterator match_end =
+      term_transformer_->FindNormalizedNonLatinMatchEndPosition(
+          term, char_itr, rest_normalized_term);
+  if (match_end.utf8_index() > char_itr.utf8_index()) {
+    return match_end;
+  }
+  if (pinyin_transformer_ != nullptr) {
+    return pinyin_transformer_->FindPinyinMatchEndPosition(
+        term, char_itr, rest_normalized_term);
+  }
+  return match_end;
 }
 
 }  // namespace lib

@@ -30,8 +30,10 @@
 #include "icing/file/file-backed-vector.h"
 #include "icing/file/filesystem.h"
 #include "icing/file/memory-mapped-file-backed-proto-log.h"
+#include "icing/file/persistent-id-to-string-mapper.h"
 #include "icing/file/portable-file-backed-proto-log.h"
 #include "icing/proto/debug.pb.h"
+#include "icing/proto/deletion.pb.h"
 #include "icing/proto/document.pb.h"
 #include "icing/proto/document_wrapper.pb.h"
 #include "icing/proto/internal/scorable_property_set.pb.h"
@@ -44,8 +46,11 @@
 #include "icing/schema/schema-store.h"
 #include "icing/store/corpus-associated-scoring-data.h"
 #include "icing/store/corpus-id.h"
+#include "icing/store/deletion-store.h"
 #include "icing/store/document-associated-score-data.h"
+#include "icing/store/document-change.h"
 #include "icing/store/document-filter-data.h"
+#include "icing/store/document-group-info.h"
 #include "icing/store/document-id.h"
 #include "icing/store/key-mapper.h"
 #include "icing/store/namespace-id-fingerprint.h"
@@ -67,8 +72,8 @@ class DocumentStore {
  public:
   struct Header {
     // Previously used magic numbers, please avoid reusing those:
-    // [0x1b99c8b0, 0x3e005b5e, 0x8a32cd1f, 0x2eea71de]
-    static constexpr int32_t kMagic = 0x142f84cd;
+    // [0x1b99c8b0, 0x3e005b5e, 0x8a32cd1f, 0x2eea71de, 0x142f84cd]
+    static constexpr int32_t kMagic = 0x59178048;
 
     // Holds the magic as a quick sanity check against file corruption.
     int32_t magic;
@@ -116,13 +121,6 @@ class DocumentStore {
     bool derived_files_regenerated;
   };
 
-  struct DocumentMetadata {
-    std::string schema_type_name;
-    std::string name_space;
-    std::string uri;
-    DocumentId document_id;
-  };
-
   // Not copyable
   DocumentStore(const DocumentStore&) = delete;
   DocumentStore& operator=(const DocumentStore&) = delete;
@@ -143,8 +141,15 @@ class DocumentStore {
   // If initialize_stats is present, the fields related to DocumentStore will be
   // populated.
   //
-  // Does not take any ownership, and all pointers except initialize_stats must
-  // refer to valid objects that outlive the one constructed.
+  // If deletion_store is non-null and offline observers are enabled, a
+  // DeletionEvent is put into deletion_store whenever a document is deleted
+  // (see Delete() and ForceDelete()), and the last issued timestamp is restored
+  // to at least the largest deletion timestamp in deletion_store. Deleting the
+  // old version of a document when it is replaced by Put() is not a deletion.
+  //
+  // Does not take any ownership, and all pointers except initialize_stats and
+  // deletion_store must refer to valid objects that outlive the one
+  // constructed. If non-null, deletion_store must also outlive it.
   //
   // TODO(cassiewang): Consider returning a status indicating that derived files
   // were regenerated. This may be helpful in logs.
@@ -160,7 +165,8 @@ class DocumentStore {
       bool force_recovery_and_revalidate_documents, bool pre_mapping_fbv,
       bool use_persistent_hash_map, int32_t compression_level,
       uint32_t compression_threshold_bytes, int32_t compression_mem_level,
-      InitializeStatsProto* initialize_stats);
+      InitializeStatsProto* initialize_stats,
+      DeletionStore* deletion_store = nullptr);
 
   // Discards all derived data in the document store.
   //
@@ -184,6 +190,39 @@ class DocumentStore {
   // Returns the number of documents. The result does not filter out DocumentIds
   // of deleted or expired documents.
   int num_documents() const { return document_id_mapper_->num_elements(); }
+
+  // Issues the next timestamp for an event in this document store (e.g. a
+  // document being put). Issued timestamps are strictly increasing: the result
+  // is max(current system time, last_issued_timestamp_ms() + 1), so it follows
+  // the system clock while the clock advances, and advances by 1 per call if
+  // the clock stalls or moves backwards.
+  //
+  // The returned value is recorded as the new last issued timestamp, both in
+  // memory and in the document log header, which is persisted with the next
+  // write to the document log or PersistToDisk().
+  int64_t IssueTimestampMs();
+
+  // Returns the largest timestamp issued so far by IssueTimestampMs(), or 0 if
+  // none has been issued.
+  int64_t last_issued_timestamp_ms() const { return last_issued_timestamp_ms_; }
+
+  // Sets the timestamps that DocumentStore owns on a document that is about to
+  // be put:
+  //   - last_update_timestamp_ms is set to a newly issued timestamp.
+  //   - original_creation_timestamp_ms is copied from the existing document
+  //     with the same namespace and uri if it is alive, and set to the newly
+  //     issued timestamp otherwise.
+  // The issued timestamp is also set in the document log header, so it is
+  // persisted together with the document by the next Put().
+  //
+  // Must be called before the document is put, and only for documents put by
+  // clients (e.g. not for documents copied by OptimizeInto()).
+  //
+  // Returns:
+  //   OK on success
+  //   INTERNAL_ERROR on IO error
+  libtextclassifier3::Status SetDocumentOperationTimestamps(
+      DocumentProto* document);
 
   // Puts a single document into document store.
   //
@@ -251,7 +290,8 @@ class DocumentStore {
   // or expired). Order of namespaces is undefined.
   std::vector<std::string> GetAllNamespaces() const;
 
-  // TODO(b/384947619): migrate Delete APIs to return DocumentMetadata.
+  // TODO(b/384947619): migrate Delete APIs to return DocumentGroupInfo or
+  // DocumentMetadata.
 
   // Deletes the document identified by the given namespace and uri, only if it
   // is still alive. The document proto will be erased immediately.
@@ -271,6 +311,13 @@ class DocumentStore {
   // Deletes the document identified by the given document_id, only if it is
   // still alive. The document proto will be erased immediately.
   //
+  // If deletion events are enabled (see Create()), also puts a DeletionEvent
+  // for the document into the DeletionStore. If putting it fails and
+  // ignore_deletion_event_failure is true, logs the error and deletes the
+  // document without it, so offline observers miss the deletion. Only set it
+  // for deletions whose failure is worse, e.g. would fail initialization or
+  // wipe out all data.
+  //
   // NOTE:
   //    Space is not reclaimed for deleted documents until Optimize() is
   //    called.
@@ -278,16 +325,26 @@ class DocumentStore {
   // Returns:
   //   OK on success
   //   NOT_FOUND if the document doesn't exist (i.e. deleted or expired)
-  //   INTERNAL_ERROR on IO error
+  //   INTERNAL_ERROR on IO error. If putting the DeletionEvent fails, the
+  //     document isn't deleted, unless ignore_deletion_event_failure is true.
+  //     The DeletionEvent is put before the document is erased, so if erasing
+  //     fails, the DeletionEvent is kept even though the document isn't
+  //     deleted.
   //   INVALID_ARGUMENT if document_id is invalid.
   libtextclassifier3::Status Delete(DocumentId document_id,
-                                    int64_t current_time_ms);
+                                    int64_t current_time_ms,
+                                    bool ignore_deletion_event_failure = false);
 
   // Deletes the document identified by the given document_id. The document
   // proto will be erased immediately.
   //
   // Different from Delete(), this method promises that the document proto will
   // be erased even if the document is expired.
+  //
+  // If deletion events are enabled (see Create()), also puts a DeletionEvent
+  // for the document into the DeletionStore, unless the document has already
+  // been replaced by a newer document with the same namespace and uri. See
+  // Delete() for ignore_deletion_event_failure.
   //
   // NOTE:
   //    Space is not reclaimed for deleted documents until Optimize() is
@@ -296,10 +353,27 @@ class DocumentStore {
   // Returns:
   //   DocumentMetadata of the deleted document on success
   //   NOT_FOUND_ERROR if the document doesn't exist or has been deleted
-  //   INTERNAL_ERROR on IO error
+  //   INTERNAL_ERROR on IO error. If putting the DeletionEvent fails, the
+  //     document isn't deleted, unless ignore_deletion_event_failure is true.
+  //     The DeletionEvent is put before the document is erased, so if erasing
+  //     fails, the DeletionEvent is kept even though the document isn't
+  //     deleted.
   //   INVALID_ARGUMENT_ERROR if document_id is invalid.
   libtextclassifier3::StatusOr<DocumentMetadata> ForceDelete(
-      DocumentId document_id);
+      DocumentId document_id, bool ignore_deletion_event_failure = false);
+
+  // Puts the DeletionEvents of the expired documents that OptimizeInto() didn't
+  // copy (see OptimizeResult::expired_document_deletion_events) into the
+  // DeletionStore, in order, issuing a deletion timestamp for each. Should be
+  // called on the new document store once the caller has switched to it.
+  //
+  // No-op if deletion events are not enabled (see Create()).
+  //
+  // Returns:
+  //   OK on success
+  //   INTERNAL_ERROR on IO error
+  libtextclassifier3::Status PutExpiredDocumentDeletionEvents(
+      std::vector<DeletionEvent> expired_document_deletion_events);
 
   // Returns the NamespaceId of the string namespace
   //
@@ -340,6 +414,57 @@ class DocumentStore {
   libtextclassifier3::StatusOr<DocumentId> GetDocumentId(
       const NamespaceIdFingerprint& doc_namespace_id_uri_fingerprint) const;
 
+  // Helper method to find the URI that is associated with the given DocumentId.
+  //
+  // NOTE: This does not check if the document has expired and will return the
+  // URI of the document even if it has expired. Callers can call
+  // GetAliveDocumentFilterData(document_id, current_time_ms) to ensure it
+  // refers to an alive Document.
+  //
+  // NOTE: The URI is returned as an owned std::string copied out of the
+  // underlying mmapped storage, so it remains valid after subsequent Put /
+  // Delete calls on this DocumentStore, and after the DocumentStore is
+  // destroyed.
+  //
+  // Returns:
+  //   The URI on success
+  //   INVALID_ARGUMENT if document_id is less than 0 or greater than the
+  //                    maximum value
+  //   NOT_FOUND if the document doesn't exist or has been deleted
+  //   INTERNAL_ERROR on IO error
+  libtextclassifier3::StatusOr<std::string> GetUri(
+      DocumentId document_id) const;
+
+  // Returns the alive (not deleted and not expired) documents that were added
+  // or updated after timestamp_ms, i.e. whose effective last update timestamp
+  // is strictly greater than timestamp_ms, as DocumentChanges sorted by
+  // operation timestamp. A document that was updated multiple times after
+  // timestamp_ms is only returned once, for its latest version. Deleted
+  // documents are not returned, including documents that were added and then
+  // deleted after timestamp_ms.
+  //
+  // If schemas is non-empty, only documents whose schema type is in schemas
+  // are returned. Schema types in schemas that don't exist are ignored. If
+  // schemas is empty, documents of all schema types are returned.
+  //
+  // At most max_changes changes are returned, so none are returned if
+  // max_changes is 0. If there are more changes after the returned ones,
+  // next_change_timestamp_ms is set to the operation timestamp of the first
+  // one. See DocumentChangeResult for how to fetch the next page.
+  //
+  // REQUIRES: effective last update timestamps in the score cache are
+  //   non-decreasing in document id order. This is used to binary search for
+  //   the first document updated after timestamp_ms.
+  //
+  // Returns:
+  //   A DocumentChangeResult on success
+  //   INVALID_ARGUMENT if max_changes is negative
+  //   FAILED_PRECONDITION if offline observers are not enabled
+  //   INTERNAL_ERROR on IO error or inconsistent derived data
+  libtextclassifier3::StatusOr<DocumentChangeResult> GetAddedOrUpdatedDocuments(
+      int64_t timestamp_ms, const std::unordered_set<std::string>& schemas,
+      int max_changes, int64_t current_time_ms) const;
+
   // Returns the CorpusId associated with the given namespace and schema.
   //
   // Returns:
@@ -348,37 +473,6 @@ class DocumentStore {
   //   INTERNAL_ERROR on IO error
   libtextclassifier3::StatusOr<CorpusId> GetCorpusId(
       const std::string_view name_space, const std::string_view schema) const;
-
-  // Returns the ResultGroupingEntryId associated with the given namespace
-  // and schema.
-  //
-  // NOTE: ResultGroupingEntryIds that are generated by calls with different
-  // ResultGroupingTypes should not be compared. Returned ResultGroupingEntryIds
-  // are only guaranteed to be unique within their own ResultGroupingType.
-  //
-  // Returns:
-  //   A valid ResultGroupingEntryId on success
-  //   std::nullopt there is no such result grouping entry id (e.g. result group
-  //     type is not supported, result group type is based on the given
-  //     namespace/schema but the namespace/schema doesn't exist).
-  std::optional<int32_t> GetResultGroupingEntryId(
-      ResultSpecProto::ResultGroupingType result_group_type,
-      std::string_view name_space, std::string_view schema) const;
-
-  // Returns the ResultGrouping Entry Id associated with the given NamespaceId
-  // and SchemaTypeId
-  //
-  // NOTE: ResultGroupingEntryIds that are generated by calls with different
-  // ResultGroupingTypes should not be compared. Returned ResultGroupingEntryIds
-  // are only guaranteed to be unique within their own ResultGroupingType.
-  //
-  // Returns:
-  //   A valid ResultGroupingEntryId on success
-  //   std::nullopt if there is no such result grouping entry id (result group
-  //     type is not supported).
-  std::optional<int32_t> GetResultGroupingEntryId(
-      ResultSpecProto::ResultGroupingType result_group_type,
-      NamespaceId namespace_id, SchemaTypeId schema_type_id) const;
 
   // Returns the DocumentAssociatedScoreData of the document specified by the
   // DocumentId.
@@ -431,61 +525,21 @@ class DocumentStore {
   bool IsDocumentAlive(std::string_view name_space, std::string_view uri,
                        int64_t current_time_ms) const;
 
-  // Updates the expiration timestamp of the given document only if the document
-  // is not deleted (note: expired document's expiration timestamp can be
-  // updated decreasingly).
-  //
-  // Currently we only allow to decrease the expiration timestamp. This prevents
-  // us from making an expired document alive again.
-  //
-  // The input expiration timestamp is usually the propagated expiration
-  // timestamp computed from the document dependencies (expiration and delete
-  // propagation).
-  //
-  // Returns:
-  //   On success, the final value of the expiration timestamp and a boolean
-  //     flag that indicates if the expiration timestamp is updated. If the
-  //     input expiration timestamp is not smaller than the current expiration
-  //     timestamp stored in DocumentFilterData cache, then it is no-op and the
-  //     current expiration timestamp will be returned.
-  //   NOT_FOUND_ERROR if the document is deleted
-  //   INVALID_ARGUMENT_ERROR if document_id is invalid
-  //   Any FileBackedVector error
-  struct UpdateDocumentExpirationTimestampResult {
-    // The final value of the expiration timestamp.
-    int64_t final_expiration_timestamp_ms;
-
-    // Whether the expiration timestamp was updated or not.
-    bool was_updated;
-  };
-  libtextclassifier3::StatusOr<UpdateDocumentExpirationTimestampResult>
-  UpdateDocumentExpirationTimestamp(DocumentId document_id,
-                                    int64_t expiration_timestamp_ms);
-
-  // Resets the expiration timestamp as the raw expiration timestamp of all
-  // alive documents. See DocumentFilterData for more details.
-  //
-  // Note: this is usually called before recomputing propagated expiration
-  // timestamps when Icing detects the document dependency (expiration and
-  // delete propagation) should be re-evaluated.
-  //
-  // Returns:
-  //   OK on success
-  //   Any FileBackedVector error
-  libtextclassifier3::Status ResetAllAliveExpirationTimestampsToRaw(
-      int64_t current_time_ms);
-
   // Purges all expired documents given the current time.
   //
   // Note: documents that expire before
   //   current_time_ms + feature_flags_.expired_document_purge_threshold_ms()
   //   will also be purged.
   //
+  // Each document is purged with ForceDelete(), with
+  // ignore_deletion_event_failure.
+  //
   // Returns:
-  //   A vector of purged expired document metadata on success
+  //   A DocumentGroupInfo that contains the information about the purged
+  //     expired document metadata on success
   //   INTERNAL_ERROR on IO error
-  libtextclassifier3::StatusOr<std::vector<DocumentMetadata>>
-  PurgeExpiredDocuments(int64_t current_time_ms);
+  libtextclassifier3::StatusOr<DocumentGroupInfo> PurgeExpiredDocuments(
+      int64_t current_time_ms, bool ignore_deletion_event_failure = false);
 
   // Returns the expiration timestamp (in milliseconds) of the document that
   // will expire next, relative to current_time_ms. If there are no more expired
@@ -567,7 +621,20 @@ class DocumentStore {
   DocumentStorageInfoProto GetStorageInfo() const;
 
   struct UpdateSchemaStoreResult {
+    // Grouped metadata of deleted documents due to (force) schema changes.
+    //
+    // Note: this field is only populated if
+    //   feature_flags_.enable_delete_propagation_from() is true. If populated,
+    //   deleted_doc_group_info.GetTotalNumDocs() will be equal to
+    //   deleted_document_count.
+    DocumentGroupInfo deleted_doc_group_info;
+
+    // # of deleted documents due to (force) schema changes.
+    // TODO(b/446719537): remove this field once deleted_doc_group_info is fully
+    // released.
     int deleted_document_count = 0;
+
+    // Whether any document store derived files have been changed.
     bool derived_files_changed = false;
   };
   // Update any derived data off of the SchemaStore with the new SchemaStore.
@@ -640,6 +707,16 @@ class DocumentStore {
 
     // A set of blob handles that are dead and need to be removed.
     std::unordered_set<std::string> dead_blob_handles;
+
+    // DeletionEvents for the expired documents that weren't copied into the
+    // new directory, in order of document id. Their deletion timestamps are
+    // not set, since the deletion only happens once the caller switches to the
+    // new document store; see PutExpiredDocumentDeletionEvents(). Expired
+    // documents that have been replaced by a newer document with the same
+    // namespace and uri are skipped (see IsReplaced()).
+    //
+    // Only populated if deletion events are enabled (see Create()).
+    std::vector<DeletionEvent> expired_document_deletion_events;
   };
   // Copy data from current base directory into a new directory. Any outdated or
   // deleted data won't be copied. During the process, document/namespace ids
@@ -707,12 +784,18 @@ class DocumentStore {
                          bool pre_mapping_fbv, bool use_persistent_hash_map,
                          int32_t compression_level,
                          uint32_t compression_threshold_bytes,
-                         int32_t compression_mem_level);
+                         int32_t compression_mem_level,
+                         DeletionStore* deletion_store);
 
   const Filesystem* const filesystem_;
   const std::string base_dir_;
   const Clock& clock_;
   const FeatureFlags& feature_flags_;  // Does not own.
+
+  // Stores a DeletionEvent for every deleted document. Does not own. May be
+  // null, in which case (or if offline observers are disabled) no
+  // DeletionEvents are put.
+  DeletionStore* const deletion_store_;
 
   // Handles the ground truth schema and all of the derived data off of the
   // schema
@@ -747,6 +830,10 @@ class DocumentStore {
 
   // DocumentId to file offset mapping
   std::unique_ptr<FileBackedVector<int64_t>> document_id_mapper_;
+
+  // DocumentId to URI mapping
+  std::unique_ptr<PersistentIdToStringMapper<DocumentId>>
+      document_id_to_uri_mapper_;
 
   // A cache of document associated scores. The ground truth of the scores is
   // DocumentProto stored in document_log_. This cache contains:
@@ -794,6 +881,11 @@ class DocumentStore {
   // so they need to be updated when document ids change.
   std::unique_ptr<UsageStore> usage_store_;
 
+  // The largest timestamp issued by IssueTimestampMs() so far. Used to keep
+  // issued timestamps strictly increasing even if the system clock moves
+  // backwards. 0 if none has been issued.
+  int64_t last_issued_timestamp_ms_ = 0;
+
   // Used internally to indicate whether the class has been initialized. This is
   // to guard against cases where the object has been created, but Initialize
   // fails in the constructor. If we have successfully exited the constructor,
@@ -836,7 +928,102 @@ class DocumentStore {
   //   document_id
   //      mapper.
   //   3. Create header and store the updated combined checksum
+  //
+  // Returns:
+  //   OK on success.
+  //   DATA_LOSS if data was lost during regeneration (e.g. due to truncating
+  //             zero-filled entries).
+  //   Error on failure.
   libtextclassifier3::Status RegenerateDerivedFiles(bool revalidate_documents);
+
+  // Fills the effective_last_update_timestamp_ms of score cache entries that
+  // are 0 (documents put without a timestamp, and erased documents), so that
+  // the score cache is non-decreasing by document id.
+  //
+  // Does nothing if no timestamp has been issued yet, i.e. the document log
+  // header value is 0 and every entry is 0. Otherwise every 0 entry is filled:
+  //   - Entries followed by a non-zero entry get the timestamp of the next
+  //     non-zero entry.
+  //   - Trailing entries get max(current system time, largest + 1), where
+  //     largest is the max of the last non-zero entry and the document log
+  //     header value, and the value is recorded in the document log header.
+  // No document entries in the document log are modified.
+  libtextclassifier3::Status FillMissingEffectiveLastUpdateTimestamps();
+
+  // Sets last_issued_timestamp_ms_ to the largest of:
+  //   - The value stored in the document log header. It can be behind or
+  //     reset, e.g. after a header checksum mismatch or by an older version of
+  //     the code.
+  //   - The largest effective_last_update_timestamp_ms in the score cache,
+  //     which covers every document that is still in the log.
+  //   - The largest deletion timestamp ever put into deletion_store_ (if
+  //     non-null), which covers timestamps issued for deletions.
+  void RestoreLastIssuedTimestamp();
+
+  // Returns whether DeletionEvents should be put into deletion_store_.
+  bool ShouldPutDeletionEvents() const {
+    return feature_flags_.enable_offline_observers() &&
+           deletion_store_ != nullptr;
+  }
+
+  // Returns whether document, which has document_id, has been replaced by a
+  // newer document with the same namespace and uri.
+  //
+  // An expired document isn't deleted when a newer document with the same
+  // namespace and uri is put, so it can still be removed (e.g. force deleted or
+  // purged by optimize) afterwards. Its namespace and uri then refer to the
+  // newer document, which still exists, so the removal isn't a deletion from
+  // the client's perspective and shouldn't get a DeletionEvent.
+  //
+  // Returns:
+  //   Whether the document has been replaced on success
+  //   INTERNAL_ERROR on IO error
+  libtextclassifier3::StatusOr<bool> IsReplaced(
+      DocumentId document_id, const DocumentProto& document) const;
+
+  // Creates a DeletionEvent, without a deletion timestamp, for document, which
+  // has document_id. The last update timestamp is read from the score cache, so
+  // this must be called before the document's derived data is cleared.
+  //
+  // Returns:
+  //   The DeletionEvent on success
+  //   INTERNAL_ERROR on IO error
+  libtextclassifier3::StatusOr<DeletionEvent> CreateDeletionEvent(
+      DocumentId document_id, const DocumentProto& document) const;
+
+  // Reads the expired document with document_id from the DocumentLog, creates
+  // its DeletionEvent with CreateDeletionEvent, and appends it to
+  // deletion_events. Nothing is appended if the document has been replaced
+  // (see IsReplaced()).
+  //
+  // Returns:
+  //   OK on success
+  //   INTERNAL_ERROR on IO error
+  libtextclassifier3::Status AppendDeletionEvent(
+      DocumentId document_id,
+      std::vector<DeletionEvent>* deletion_events) const;
+
+  // Issues a deletion timestamp for deletion_event and puts it into
+  // deletion_store_. If the put fails and ignore_deletion_event_failure is
+  // true, logs the error and returns OK.
+  //
+  // REQUIRES: ShouldPutDeletionEvents() is true.
+  //
+  // Returns:
+  //   OK on success
+  //   INTERNAL_ERROR on IO error
+  libtextclassifier3::Status PutDeletionEvent(
+      DeletionEvent deletion_event, bool ignore_deletion_event_failure);
+
+  // Implementation of Delete(document_id, current_time_ms,
+  // ignore_deletion_event_failure). is_replacement is true when the document is
+  // deleted because a newer document with the same namespace and uri replaced
+  // it (see InternalPut()). Unless is_replacement is true, also puts a
+  // DeletionEvent for the document if ShouldPutDeletionEvents() is true.
+  libtextclassifier3::Status InternalDelete(DocumentId document_id,
+                                            int64_t current_time_ms,
+                                            bool is_replacement,
+                                            bool ignore_deletion_event_failure);
 
   // Resets the unique_ptr to the document_key_mapper, deletes the underlying
   // file, and re-creates a new instance of the document_key_mapper .
@@ -849,6 +1036,13 @@ class DocumentStore {
   //
   // Returns OK or any IO errors.
   libtextclassifier3::Status ResetDocumentIdMapper();
+
+  // Resets the unique_ptr to the document_id_to_uri_mapper, deletes the
+  // underlying files, and re-creates a new instance of the
+  // document_id_to_uri_mapper.
+  //
+  // Returns OK or any IO errors.
+  libtextclassifier3::Status ResetDocumentIdToUriMapper();
 
   // Resets the unique_ptr to the score_cache, deletes the underlying file, and
   // re-creates a new instance of the score_cache.
@@ -953,8 +1147,15 @@ class DocumentStore {
   libtextclassifier3::Status UpdateFilterCache(
       DocumentId document_id, const DocumentFilterData& filter_data);
 
-  // Helper method to clear the derived data of a document
+  // Helper method to clear the derived data of a deleted document. The
+  // document's existing entry in the score cache must exist.
   libtextclassifier3::Status ClearDerivedData(DocumentId document_id);
+
+  // Helper method to write the derived data of document_id as a deleted
+  // document, with the given effective_last_update_timestamp_ms in the score
+  // cache.
+  libtextclassifier3::Status ResetDerivedData(
+      DocumentId document_id, int64_t effective_last_update_timestamp_ms);
 
   // Sets usage scores for the given document.
   libtextclassifier3::Status SetUsageScores(

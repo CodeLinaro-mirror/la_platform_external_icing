@@ -64,7 +64,7 @@ class AverageAggregationScorer : public AggregationScorer {
       // rank higher than non-empty children with negative scores.
       return 0.0;
     }
-    return std::reduce(
+    return std::accumulate(
                children.begin(), children.end(), 0.0,
                [](double prev, const ScoredDocumentHit& item) -> double {
                  return prev + item.score();
@@ -97,7 +97,7 @@ class SumAggregationScorer : public AggregationScorer {
  public:
   double GetScore(const ScoredDocumentHit& parent,
                   const std::vector<ScoredDocumentHit>& children) override {
-    return std::reduce(
+    return std::accumulate(
         children.begin(), children.end(), 0.0,
         [](double prev, const ScoredDocumentHit& item) -> double {
           return prev + item.score();
